@@ -5,6 +5,8 @@
 
 - :func:`web_search` / :func:`read_webpage`：浏览器能力（360 → cn.bing → www.bing 多源
   自动兜底，检测反爬验证页，支持读取网页正文）
+- :func:`web_deep_search`：3.2.4 网页深度搜索（SearXNG/DDGS/Tavily + 内置多源容错，
+  并发全文抓取并做广告/相关性/质量/去重/安全过滤，延迟加载，需 trafilatura、ddgs）
 - :func:`lookup_baike`：百度百科词条权威摘要（免密钥开放接口，人物/电影/植物/概念等实体）
 - :func:`get_weather`：城市天气预报（Open-Meteo，自动地理编码，支持中文城市名）
 - :func:`plant_care_guide`：花草养护知识（百科概述 + 自动组织"浇水/光照/施肥"关键词搜索）
@@ -460,4 +462,36 @@ def plant_care_guide(plant: str) -> str:
     return "\n".join(lines)
 
 
-ALL_TOOLS = [web_search, read_webpage, lookup_baike, get_weather, plant_care_guide]
+# --------------------------------------------------------------------------- #
+# 3.2.4 网页深度搜索（全文抓取 + 过滤流水线，延迟加载，不破坏本模块零依赖）
+# --------------------------------------------------------------------------- #
+
+
+def web_deep_search(query: str, max_pages: int = 5) -> str:
+    """联网深度搜索并抓取网页全文：自动完成搜索→初筛→并发抓取→广告/相关性/质量/去重/安全过滤→分块打分。
+
+    参数 query 为搜索问题；max_pages 为最多处理的页面数（3~8，默认 5）。
+    与 web_search 的区别：web_search 只给标题、链接和摘要；本工具返回抓取并
+    清洗过滤后的正文要点，每条都标注来源链接与发布时间，适合知识库内容不足、
+    需要最新网络资料或多源交叉验证时使用。
+    需要先安装依赖（swift 环境）：pip install trafilatura ddgs。
+    """
+    import sys as _sys
+    from pathlib import Path as _Path
+
+    repo_root = _Path(__file__).resolve().parent.parent
+    if str(repo_root) not in _sys.path:
+        _sys.path.insert(0, str(repo_root))
+    try:
+        from script.web_search_pipeline import format_for_agent, run_pipeline
+    except ImportError as exc:
+        return (
+            "网页深度搜索依赖未安装，请在 swift 环境执行：\n"
+            "  pip install trafilatura ddgs\n"
+            f"（导入失败：{exc}）。在此之前可先用 web_search 获取链接与摘要。"
+        )
+    result = run_pipeline(query, max_pages=max(3, min(int(max_pages), 8)))
+    return format_for_agent(result)
+
+
+ALL_TOOLS = [web_search, read_webpage, web_deep_search, lookup_baike, get_weather, plant_care_guide]
