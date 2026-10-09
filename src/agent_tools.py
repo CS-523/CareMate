@@ -1,0 +1,463 @@
+# -*- coding: utf-8 -*-
+"""给 ReAct Agent 使用的一组开箱即用工具。
+
+全部基于 Python 标准库实现，不引入额外依赖；联网接口均选用免密钥的公开数据源：
+
+- :func:`web_search` / :func:`read_webpage`：浏览器能力（360 → cn.bing → www.bing 多源
+  自动兜底，检测反爬验证页，支持读取网页正文）
+- :func:`lookup_baike`：百度百科词条权威摘要（免密钥开放接口，人物/电影/植物/概念等实体）
+- :func:`get_weather`：城市天气预报（Open-Meteo，自动地理编码，支持中文城市名）
+- :func:`plant_care_guide`：花草养护知识（百科概述 + 自动组织"浇水/光照/施肥"关键词搜索）
+
+直接传入 ``ReActAgent(tools=[...])`` 即可，模型靠函数名与 docstring 决定何时调用。
+"""
+
+from __future__ import annotations
+
+import html as html_lib
+import json
+import re
+import socket
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from html.parser import HTMLParser
+from typing import List, Optional, Tuple
+
+_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+_TIMEOUT = 15
+_FETCH_LIMIT_BYTES = 512 * 1024   # read_webpage 最多下载 512KB
+_TEXT_LIMIT = 3000                # 单页正文字符上限
+
+# 搜索请求的最小间隔（秒），降低被反爬封禁的概率
+_LAST_SEARCH_TS = 0.0
+_SEARCH_INTERVAL = 0.8
+
+
+def _throttle() -> None:
+    global _LAST_SEARCH_TS
+    wait = _SEARCH_INTERVAL - (time.monotonic() - _LAST_SEARCH_TS)
+    if wait > 0:
+        time.sleep(wait)
+    _LAST_SEARCH_TS = time.monotonic()
+
+# --------------------------------------------------------------------------- #
+# HTTP 基础
+# --------------------------------------------------------------------------- #
+
+
+def _http_get(url: str, timeout: float = _TIMEOUT) -> bytes:
+    if not url.startswith(("http://", "https://")):
+        raise ValueError("URL 必须以 http:// 或 https:// 开头")
+    socket.setdefaulttimeout(timeout)
+    req = urllib.request.Request(url, headers={"User-Agent": _UA, "Accept-Language": "zh-CN,zh;q=0.9"})
+    try:
+        with urllib.request.urlopen(req) as resp:
+            return resp.read(_FETCH_LIMIT_BYTES)
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"HTTP {exc.code}：{url}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"网络请求失败：{exc.reason}") from exc
+
+
+def _decode(raw: bytes, content_type: str = "") -> str:
+    encoding = "utf-8"
+    m = re.search(r"charset=([\w-]+)", content_type, re.IGNORECASE)
+    if m:
+        encoding = m.group(1)
+    try:
+        return raw.decode(encoding, "ignore")
+    except LookupError:
+        return raw.decode("utf-8", "ignore")
+
+
+# --------------------------------------------------------------------------- #
+# 浏览器：网页搜索
+# --------------------------------------------------------------------------- #
+
+
+def _strip_tags(fragment: str) -> str:
+    text = re.sub(r"<[^>]+>", "", fragment)
+    text = html_lib.unescape(text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+# 各搜索引擎反爬/验证页特征
+_BLOCK_MARKERS = ("访问异常", "安全验证", "antispider", "/check/", "captcha", "请输入验证码")
+
+
+def _bing_search(query: str, max_results: int = 5, host: str = "cn.bing.com") -> List[Tuple[str, str, str]]:
+    """Bing 搜索（兜底源），返回 [(标题, 链接, 摘要), ...]"""
+    url = (
+        f"https://{host}/search?"
+        + urllib.parse.urlencode({"q": query, "setlang": "zh-CN", "mkt": "zh-CN"})
+    )
+    _throttle()
+    page_text = _http_get(url).decode("utf-8", "ignore")
+    if any(marker in page_text for marker in _BLOCK_MARKERS) and "b_algo" not in page_text:
+        raise RuntimeError(f"{host} 返回了反爬验证页")
+
+    results: List[Tuple[str, str, str]] = []
+    for block in re.findall(r'<li class="b_algo"[^>]*>(.*?)</li>', page_text, re.DOTALL):
+        h2 = re.search(r"<h2[^>]*>(.*?)</h2>", block, re.DOTALL)
+        link = re.search(r'<a[^>]+href="(https?://[^"]+)"', h2.group(1) if h2 else block)
+        if not link:
+            continue
+        title = _strip_tags(h2.group(1)) if h2 else ""
+        snippet = ""
+        snip_match = re.search(
+            r'<p[^>]*class="[^"]*b_lineclamp[^"]*"[^>]*>(.*?)</p>', block, re.DOTALL
+        )
+        if not snip_match:
+            snip_match = re.search(r"<p[^>]*>(.*?)</p>", block, re.DOTALL)
+        if snip_match:
+            snippet = _strip_tags(snip_match.group(1))
+        if title:
+            results.append((title, link.group(1), snippet))
+        if len(results) >= max_results:
+            break
+    return results
+
+
+def _so360_search(query: str, max_results: int = 5) -> List[Tuple[str, str, str]]:
+    """360 搜索（主力源），返回 [(标题, 链接, 摘要), ...]；反爬时抛 RuntimeError。"""
+    url = "https://www.so.com/s?" + urllib.parse.urlencode({"q": query})
+    _throttle()
+    page_text = _http_get(url).decode("utf-8", "ignore")
+    if any(marker in page_text for marker in _BLOCK_MARKERS):
+        raise RuntimeError("360 搜索返回了反爬验证页")
+
+    results: List[Tuple[str, str, str]] = []
+    for block in re.findall(r'<li class="res-list[^"]*"[^>]*>(.*?)</li>', page_text, re.DOTALL):
+        h3 = re.search(r"<h3[^>]*>(.*?)</h3>", block, re.DOTALL)
+        link = re.search(r'<a[^>]+href="(https?://[^"]+)"', h3.group(1) if h3 else block)
+        if not link:
+            continue
+        title = _strip_tags(h3.group(1)) if h3 else ""
+        if not title:  # 首块常为"相关新闻"聚合，无标题，跳过
+            continue
+        snippet = ""
+        snip_match = re.search(
+            r'<p[^>]*class="[^"]*res-desc[^"]*"[^>]*>(.*?)</p>', block, re.DOTALL
+        )
+        if not snip_match:
+            snip_match = re.search(r"<p[^>]*>(.*?)</p>", block, re.DOTALL)
+        if snip_match:
+            snippet = _strip_tags(snip_match.group(1))
+        results.append((title, link.group(1), snippet))
+        if len(results) >= max_results:
+            break
+    return results
+
+
+def _web_search(query: str, max_results: int = 5) -> List[Tuple[str, str, str]]:
+    """按 360 → cn.bing → www.bing 依次尝试；反爬/失败/结果过少时自动换源。
+
+    360 首次被反爬时等待 2 秒重试一次（多数为短时频控）。
+    """
+    try:
+        results = _so360_search(query, max_results)
+        if len(results) < 2:
+            raise RuntimeError("360 结果过少")
+        return results
+    except RuntimeError:
+        time.sleep(2)
+
+    for host in ("cn.bing.com", "www.bing.com"):
+        try:
+            results = _bing_search(query, max_results, host=host)
+            if results:
+                return results
+        except RuntimeError:
+            continue
+
+    # 所有源都失败后，再给 360 一次冷却后的重试机会
+    time.sleep(3)
+    try:
+        return _so360_search(query, max_results)
+    except RuntimeError:
+        return []
+
+
+def web_search(query: str, max_results: int = 5) -> str:
+    """联网搜索网页，返回多条结果（标题、链接、摘要）。
+
+    适用于需要最新信息或开放域知识的问题，例如 "最近的新闻"、"某产品的官网"。
+    参数 query 为搜索关键词；max_results 为返回条数（1~8，默认 5）。
+    拿到链接后如需全文，再调用 read_webpage。
+    """
+    max_results = max(1, min(int(max_results), 8))
+    results = _web_search(query, max_results)
+    if not results:
+        return (
+            f"没有搜索到与 {query!r} 相关的结果（搜索引擎可能暂时限流）。"
+            "可换一组关键词重试；如果是查某个具体名词（人物/电影/植物/概念），改用 lookup_baike。"
+        )
+    lines = [f"关键词：{query}，共 {len(results)} 条结果："]
+    for i, (title, link, snippet) in enumerate(results, 1):
+        lines.append(f"\n{i}. {title}\n   链接：{link}")
+        if snippet:
+            lines.append(f"   摘要：{snippet}")
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- #
+# 浏览器：读取网页正文
+# --------------------------------------------------------------------------- #
+
+
+class _TextExtractor(HTMLParser):
+    _SKIP_TAGS = {"script", "style", "noscript", "head", "header", "footer", "nav"}
+    _BLOCK_TAGS = {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "section", "article"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._parts: List[str] = []
+        self._skip_depth = 0
+
+    def handle_starttag(self, tag: str, attrs):
+        if tag in self._SKIP_TAGS:
+            self._skip_depth += 1
+        elif tag in self._BLOCK_TAGS and self._skip_depth == 0:
+            self._parts.append("\n")
+
+    def handle_endtag(self, tag: str):
+        if tag in self._SKIP_TAGS and self._skip_depth > 0:
+            self._skip_depth -= 1
+        elif tag in self._BLOCK_TAGS and self._skip_depth == 0:
+            self._parts.append("\n")
+
+    def handle_data(self, data: str):
+        if self._skip_depth == 0:
+            self._parts.append(data)
+
+    def text(self) -> str:
+        merged = "".join(self._parts)
+        lines = [re.sub(r"[ \t]+", " ", line).strip() for line in merged.splitlines()]
+        return "\n".join(line for line in lines if line)
+
+
+_JS_REDIRECT_RE = re.compile(
+    r"window\.location(?:\.replace)?\s*\(\s*[\"']([^\"']+)[\"']", re.IGNORECASE
+)
+_META_REFRESH_RE = re.compile(
+    r'<meta[^>]+http-equiv=["\']?refresh["\']?[^>]*content=["\'][^"\']*?url=([^"\'>\s]+)',
+    re.IGNORECASE,
+)
+
+
+def _find_html_redirect(page: str, base_url: str) -> str:
+    """识别 JS location / meta refresh 跳转页，返回绝对 URL；没有则返回空串。"""
+    for pattern in (_JS_REDIRECT_RE, _META_REFRESH_RE):
+        m = pattern.search(page[:4000])
+        if m:
+            target = m.group(1).strip().rstrip("'\"")
+            target = urllib.parse.urljoin(base_url, target)
+            if target != base_url:
+                return target
+    return ""
+
+
+def _fetch_text(url: str, _hops: int = 0) -> str:
+    socket.setdefaulttimeout(_TIMEOUT)
+    req = urllib.request.Request(url, headers={"User-Agent": _UA, "Accept-Language": "zh-CN,zh;q=0.9"})
+    try:
+        with urllib.request.urlopen(req) as resp:
+            content_type = resp.headers.get("Content-Type", "")
+            raw = resp.read(_FETCH_LIMIT_BYTES)
+            final_url = resp.geturl()
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"HTTP {exc.code}：{url}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"网络请求失败：{exc.reason}") from exc
+
+    page = _decode(raw, content_type)
+    extractor = _TextExtractor()
+    extractor.feed(page)
+    text = extractor.text()
+
+    # 正文为空时，可能是搜索引擎的 JS/meta 跳转页，最多跟随 2 跳，防止连环跳转
+    if len(text.strip()) < 50 and _hops < 2:
+        target = _find_html_redirect(page, final_url)
+        if target:
+            return _fetch_text(target, _hops + 1)
+    return text
+
+
+def read_webpage(url: str) -> str:
+    """读取指定网址的网页正文（自动去除 HTML 标签与脚本），纯文本返回。
+
+    参数 url 为完整网址（http/https）。适合在 web_search 拿到链接后阅读全文；
+    搜索引擎的 JS/meta 中转跳转可自动跟随一跳。
+    正文较长时只返回前 3000 字符。
+    """
+    text = _fetch_text(url)
+    if len(text) > _TEXT_LIMIT:
+        text = text[:_TEXT_LIMIT] + f"\n...（网页正文已截断，共 {len(text)} 字符）"
+    return text or "已读取页面，但未提取到有效正文（可能是登录墙或纯脚本页面）。"
+
+
+# --------------------------------------------------------------------------- #
+# 天气预报（Open-Meteo，免密钥）
+# --------------------------------------------------------------------------- #
+
+# WMO 天气代码 -> 中文描述（Open-Meteo 官方代码表）
+_WMO = {
+    0: "晴", 1: "大致晴朗", 2: "局部多云", 3: "阴",
+    45: "雾", 48: "冻雾",
+    51: "小毛毛雨", 53: "毛毛雨", 55: "大毛毛雨",
+    56: "冻毛毛雨", 57: "强冻毛毛雨",
+    61: "小雨", 63: "中雨", 65: "大雨",
+    66: "冻雨", 67: "强冻雨",
+    71: "小雪", 73: "中雪", 75: "大雪", 77: "雪粒",
+    80: "小阵雨", 81: "阵雨", 82: "强阵雨",
+    85: "小阵雪", 86: "强阵雪",
+    95: "雷暴", 96: "雷暴伴小冰雹", 99: "雷暴伴大冰雹",
+}
+
+
+def get_weather(city: str, days: int = 3) -> str:
+    """查询城市当前天气与未来几天的预报。
+
+    参数 city 为城市名称（中文或英文均可，如 "北京"、"上海"）；
+    days 为总共返回的天数（1~7，默认 3）：days=1 只返回当前实况；
+    只要问到"明天/后天/未来/周末/要不要带伞"，days 必须 >= 2，
+    例如问明天传 2、问后三天传 4。
+    返回气温、湿度、风力、降水概率等。
+    """
+    days = max(1, min(int(days), 7))
+
+    geo_url = (
+        "https://geocoding-api.open-meteo.com/v1/search?"
+        + urllib.parse.urlencode({"name": city, "count": 1, "language": "zh", "format": "json"})
+    )
+    geo_raw = _http_get(geo_url, timeout=10)
+    geo = json.loads(geo_raw.decode("utf-8", "ignore"))
+    places = geo.get("results") or []
+    if not places:
+        return f"没有找到城市 {city!r}，请换一个更常见的城市名（如 北京 / 上海 / 广州）。"
+    place = places[0]
+    lat, lon = place["latitude"], place["longitude"]
+    full_name = place.get("name", city)
+    if place.get("admin1") and place["admin1"] != full_name:
+        full_name += f"（{place['admin1']}）"
+    if place.get("country"):
+        full_name += f"，{place['country']}"
+
+    forecast_url = (
+        "https://api.open-meteo.com/v1/forecast?"
+        + urllib.parse.urlencode(
+            {
+                "latitude": lat,
+                "longitude": lon,
+                "current": "temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m",
+                "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max",
+                "timezone": "Asia/Shanghai",
+                "forecast_days": days,
+            }
+        )
+    )
+    data = json.loads(_http_get(forecast_url).decode("utf-8", "ignore"))
+    cur = data["current"]
+    daily = data["daily"]
+
+    lines = [
+        f"【{full_name}】天气（来源 Open-Meteo，当地时间 {cur['time'].replace('T', ' ')}）",
+        f"当前：{_WMO.get(cur['weather_code'], '未知')}，"
+        f"气温 {cur['temperature_2m']}℃，相对湿度 {cur['relative_humidity_2m']}%，"
+        f"风速 {cur['wind_speed_10m']} km/h。",
+    ]
+    if days > 1:
+        lines.append(f"未来 {days - 1} 天预报：")
+        for i in range(1, days):
+            lines.append(
+                f"- {daily['time'][i]}：{_WMO.get(daily['weather_code'][i], '未知')}，"
+                f"{daily['temperature_2m_min'][i]}~{daily['temperature_2m_max'][i]}℃，"
+                f"最大降水概率 {daily['precipitation_probability_max'][i]}%"
+            )
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- #
+# 百度百科词条（免密钥开放接口，结构化、比搜索引擎稳定）
+# --------------------------------------------------------------------------- #
+
+
+def lookup_baike(keyword: str) -> str:
+    """查询百度百科词条的权威摘要，适合问"某个人物/电影/植物/地名/概念是什么、介绍一下"。
+
+    参数 keyword 为词条名，如 "一眉道人"、"林正英"、"绿萝"、"量子纠缠"。
+    返回词条概述（没有该词条时会明确提示，可改用 web_search）。
+    """
+    url = (
+        "https://baike.baidu.com/api/openapi/BaikeLemmaCardApi?scope=103&format=json"
+        "&appid=379020&bk_key=%s&bk_length=1000" % urllib.parse.quote(keyword)
+    )
+    data = json.loads(_http_get(url, timeout=10).decode("utf-8", "ignore"))
+    if not data.get("id") or not data.get("title"):
+        return f"百度百科没有收录 {keyword!r} 词条，可换用 web_search 搜索或换个更通用的名称。"
+
+    title = data["title"]
+    desc = data.get("desc") or ""
+    abstract = _strip_tags(data.get("abstract", ""))
+    link = "https://baike.baidu.com/item/" + urllib.parse.quote(title)
+    lines = [f"【{title}】" + (f"（{desc}）" if desc else "")]
+    if abstract:
+        lines.append(abstract)
+    lines.append(f"来源：{link}")
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- #
+# 花草养护知识
+# --------------------------------------------------------------------------- #
+
+
+def _baike_card(keyword: str) -> Optional[dict]:
+    """查百科词条；命中返回 dict，未收录返回 None。"""
+    url = (
+        "https://baike.baidu.com/api/openapi/BaikeLemmaCardApi?scope=103&format=json"
+        "&appid=379020&bk_key=%s&bk_length=1000" % urllib.parse.quote(keyword)
+    )
+    data = json.loads(_http_get(url, timeout=10).decode("utf-8", "ignore"))
+    if data.get("id") and data.get("title"):
+        return data
+    return None
+
+
+def plant_care_guide(plant: str) -> str:
+    """检索某种花草/绿植的养护方法（浇水、光照、温度、施肥、繁殖等）。
+
+    参数 plant 为植物名称，如 "绿萝"、"月季"、"多肉"、"发财树"。
+    返回百科基础资料与网上的养护经验摘要、来源链接；
+    若需要某篇文章全文，可再用 read_webpage 读取链接。
+    """
+    lines = [f"【{plant}】养护知识："]
+
+    # 1) 百科基础资料（形态/习性等权威概述，接口稳定不受搜索反爬影响）
+    try:
+        card = _baike_card(plant)
+    except RuntimeError:
+        card = None
+    if card:
+        abstract = _strip_tags(card.get("abstract", ""))
+        if abstract:
+            lines.append(f"\n百科概述（{card['title']}）：{abstract}")
+
+    # 2) 联网检索养护经验
+    query = f"{plant} 的养护方法 浇水 光照 施肥 注意事项"
+    results = _web_search(query, max_results=5)
+    if results:
+        lines.append("\n网上养护经验：")
+        for i, (title, link, snippet) in enumerate(results, 1):
+            lines.append(f"\n{i}. {title}\n   链接：{link}")
+            if snippet:
+                lines.append(f"   要点：{snippet}")
+        lines.append("\n如需某篇资料的完整内容，可把链接交给 read_webpage 读取。")
+    elif not card:
+        return f"没有检索到 {plant!r} 的养护资料，请确认植物名称（如 绿萝、月季、吊兰）。"
+    return "\n".join(lines)
+
+
+ALL_TOOLS = [web_search, read_webpage, lookup_baike, get_weather, plant_care_guide]
