@@ -10,6 +10,7 @@
 | `main.py` | Agent 编排层 | 交互式 ReAct 智能体，自动调用搜索 / 读网页 / 天气 / 百科 / 花草养护等工具 |
 | `script/process_books.py` | 3.2.1 | 批量处理养鱼养花书籍（PDF/EPUB），输出结构化分块与图鉴图片 |
 | `script/web_search_pipeline.py` | 3.2.4 | 网页在线搜索：多引擎搜索 → 并发全文抓取 → 多层过滤 → 分块打分 → 缓存沉淀 |
+| `script/build_vector_store.py` | 4.1 | 向量库灌库：文本（Qwen3-Embedding 远程服务）+ 图片（Chinese-CLIP 本地）写入 Chroma |
 
 ---
 
@@ -310,6 +311,51 @@ observation = format_for_agent(result)
 
 `main.py` 的智能体已经通过 `src/agent_tools.py` 中的 `web_deep_search(query, max_pages)` 工具自动使用该流水线（已注册在 `ALL_TOOLS` 中），无需额外接线。
 
+### 3.4 向量库灌库：`script/build_vector_store.py`（方案 4.1）
+
+多库分离架构，存于 `data/vector_store/chroma/`：
+
+| Collection | 内容 | Embedding | 维度 |
+| --- | --- | --- | --- |
+| `text_chunks` | 书籍文本块 | Qwen3-Embedding-0.6B（Swift 部署的远程服务） | 1024 |
+| `images` | 书籍图鉴/配图 | Chinese-CLIP-ViT-L/14（`AI-ModelScope/chinese-clip-vit-large-patch14`，进程内推理，ModelScope 自动下载） | 768 |
+| `video_segments` | 视频片段 | — | 1024 | 预留，暂无数据 |
+
+**第 1 步：下载并部署文本 Embedding 服务（一次性）**
+
+```bash
+# 从 ModelScope 下载 Qwen3-Embedding-0.6B（原生正好 1024 维）
+modelscope download --model Qwen/Qwen3-Embedding-0.6B \
+    --local_dir /remote-home/sunxiaoting/ybkong/models/Qwen3-Embedding-0.6B
+
+# Swift 部署到 8002 端口（与 8000/8001 对话服务独立）
+CUDA_VISIBLE_DEVICES=1 swift deploy \
+    --model Qwen/Qwen3-Embedding-0.6B \
+    --task_type embedding --infer_backend pt \
+    --host 0.0.0.0 --port 8002
+
+# 验证：返回向量长度 1024 即成功
+curl http://localhost:8002/v1/embeddings \
+    -H "Content-Type: application/json" \
+    -d '{"model":"Qwen3-Embedding-0.6B","input":"金鱼白点病怎么治疗"}'
+```
+
+**第 2 步：灌库**
+
+```bash
+# 文本 + 图片全部灌库（图片模型首次运行自动从 ModelScope 下载，约 1GB）
+/remote-home/LLM/miniconda3/envs/swift/bin/python script/build_vector_store.py
+
+# 常用参数
+#   --text-only / --images-only   只灌文本或只灌图片
+#   --domain fish|flower          只灌某个领域
+#   --rebuild                     换 embedding 模型后删库全部重建
+#   --embedding-url http://...    指定 embedding 服务地址
+#   --concurrency 16              编码并发数（默认 16）
+```
+
+灌库幂等，可重复执行；模型/维度/服务地址记录在 `data/vector_store/embedding_fingerprint.json`，与本次配置不一致时脚本会拒绝写入并提示 `--rebuild`。
+
 ---
 
 ## 四、目录结构
@@ -320,15 +366,19 @@ swift/
 ├── 多模态RAG-Agent智能养护助手方案.md  # 完整方案设计
 ├── src/
 │   ├── react_agent.py               # ReAct Agent 框架 + ChatLLM（主备端点自动切换）
-│   └── agent_tools.py               # 工具集：搜索/读网页/深度搜索/天气/百科/花草养护
+│   ├── agent_tools.py               # 工具集：搜索/读网页/深度搜索/天气/百科/花草养护
+│   ├── embedding_client.py          # 4.1 Qwen3-Embedding 远程编码器 + Chinese-CLIP 本地图片编码器
+│   └── vector_store.py              # 4.1 Chroma collection schema / upsert / 模型指纹
 ├── script/
 │   ├── process_books.py             # 3.2.1 书籍 PDF/EPUB 处理流水线
 │   ├── web_search_pipeline.py       # 3.2.4 网页搜索（全文抓取+过滤）流水线
+│   ├── build_vector_store.py        # 4.1 向量库灌库
 │   └── train.sh
 └── data/
     ├── fish/                        # 养鱼原始书籍（PDF/EPUB）
     ├── flower/                      # 养花原始书籍（PDF/EPUB）
     ├── processed/                   # 书籍处理产物（full.md / chunks.jsonl / images/）
+    ├── vector_store/                # Chroma 向量库（chroma/ + embedding_fingerprint.json）
     ├── web_cache/                   # 网页搜索缓存（pages/search/pipeline/images/runs）
     └── 文件处理.md                   # 书籍处理报告
 ```
