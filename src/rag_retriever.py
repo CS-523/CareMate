@@ -147,7 +147,9 @@ class RAGRetriever:
                 "script/build_vector_store.py 完成建库灌库（方案 4.1）"
             )
         self._client = chromadb.PersistentClient(path=str(CHROMA_DIR))
-        existing = set(self._client.list_collections())
+        # chromadb 新版本 list_collections() 返回 Collection 对象（不可哈希），
+        # 直接取 name 即可，兼容旧版返回字符串名称的情况
+        existing = self._client.list_collections()
         names = {getattr(c, "name", str(c)) for c in existing}
         if TEXT_COLLECTION not in names:
             raise VectorStoreUnavailable(

@@ -3,14 +3,17 @@
 > 领域：观赏鱼养护 + 花草养护
 > 详细设计见 [多模态RAG-Agent智能养护助手方案.md](多模态RAG-Agent智能养护助手方案.md)
 
-本仓库当前包含三个可直接使用的入口：
+本仓库当前包含以下可直接使用的入口：
 
 | 入口 | 对应方案章节 | 作用 |
 | --- | --- | --- |
-| `main.py` | Agent 编排层 | 交互式 ReAct 智能体，自动调用搜索 / 读网页 / 天气 / 百科 / 花草养护等工具 |
+| `main.py` | Agent 编排层 | 交互式 ReAct 智能体（命令行），自动调用搜索 / 读网页 / 天气 / 百科 / 花草养护等工具 |
+| `script/gradio_app.py` | 应用层 | Gradio 网页界面：多轮对话 + 图片上传诊断 + 知识库来源展示 |
 | `script/process_books.py` | 3.2.1 | 批量处理养鱼养花书籍（PDF/EPUB），输出结构化分块与图鉴图片 |
 | `script/web_search_pipeline.py` | 3.2.4 | 网页在线搜索：多引擎搜索 → 并发全文抓取 → 多层过滤 → 分块打分 → 缓存沉淀 |
 | `script/build_vector_store.py` | 4.1 | 向量库灌库：文本（Qwen3-Embedding 远程服务）+ 图片（Chinese-CLIP 本地）写入 Chroma |
+
+爬虫工程位于独立的 `crawler/` 目录（Scrapy），使用方式见 3.6 节。
 
 ---
 
@@ -18,16 +21,29 @@
 
 ```mermaid
 flowchart TD
-    U[用户输入问题] --> MAIN["main.py（ReAct Agent）"]
+    U[用户输入问题] --> ENTRY{使用哪个入口}
+    ENTRY -->|命令行| MAIN["main.py（ReAct Agent）"]
+    ENTRY -->|网页界面| GR["script/gradio_app.py<br/>多轮对话 · 图片上传"]
+    GR --> MAIN
+    GR --> UPIMG[上传病鱼/病花图片]
+
     MAIN --> LLM["本地大模型服务<br/>swift deploy · localhost:8000/8001"]
     LLM --> DECIDE{Thought：需要哪类工具}
 
+    DECIDE -->|知识库文本检索| RST[rag_search_text]
+    DECIDE -->|知识库以文搜图| RSI[rag_search_image]
     DECIDE -->|要链接和摘要| WS[web_search]
     DECIDE -->|要网页全文| WDS[web_deep_search]
     DECIDE -->|读指定链接| RW[read_webpage]
     DECIDE -->|花草养护| PC[plant_care_guide]
     DECIDE -->|天气| GW[get_weather]
     DECIDE -->|名词解释| LB[lookup_baike]
+
+    RST --> VS[("Chroma 向量库<br/>data/vector_store/chroma")]
+    RSI --> VS
+    UPIMG --> VLM1[① VLM 识图生成描述]
+    VLM1 --> RST
+    VLM1 --> RSI
 
     WDS --> PIPE["script/web_search_pipeline.py"]
     WS --> ENG["搜索引擎：SearXNG / DuckDuckGo / 360 / Bing"]
@@ -37,8 +53,7 @@ flowchart TD
 
     BOOKS[data/fish、data/flower 下的 PDF/EPUB] --> PB["script/process_books.py"]
     PB --> PROC[("data/processed/<书名>/<br/>full.md · chunks.jsonl · images/")]
-    PROC -. 后续入向量库，供 RAG 检索 .-> MAIN
-    WC -. 沉淀内容审核入库 .-> PROC
+    PROC --> BVS["script/build_vector_store.py"] --> VS
 
     WS --> OBS[Observation 回喂模型]
     WDS --> OBS
@@ -46,8 +61,10 @@ flowchart TD
     PC --> OBS
     GW --> OBS
     LB --> OBS
+    RST --> OBS
+    RSI --> OBS
     OBS --> LLM
-    LLM --> FA[Final Answer：带来源链接的回答]
+    LLM --> FA[Final Answer：带来源引用的回答]
 ```
 
 ---
@@ -78,6 +95,12 @@ pip install openai requests tiktoken pymupdf EbookLib beautifulsoup4 lxml
 # 3.2.4 网页搜索流水线所需（已安装）
 pip install trafilatura ddgs          # trafilatura 2.3.1 / ddgs 9.16
 
+# Gradio 网页界面（已安装：gradio 5.50）
+pip install gradio
+
+# ---- 爬虫工程（crawler/ 目录）----
+pip install scrapy                    # 未安装，运行爬虫前需安装
+
 # ---- 可选组件 ----
 pip install tavily-python            # Tavily 搜索（需官网免费 Key，质量最高，直接返回正文）
 pip install redis                    # 用 Redis 替代默认的文件缓存
@@ -94,6 +117,9 @@ pip install playwright               # JS 渲染页面兜底（当前仅预留�
 | `TAVILY_API_KEY` | Tavily 免费 Key（tavily.com 注册） | 未设置则不使用 Tavily |
 | `WEB_CACHE_REDIS_URL` | 如 `redis://localhost:6379/0`，设置后缓存改走 Redis | 未设置则使用文件缓存 |
 | `MINERU_API_TOKEN` | MinerU 云端 OCR Key（扫描版 PDF 用） | 未设置时扫描版只标记不处理 |
+| `EMBEDDING_BASE_URL` | 检索时文本 Embedding 服务地址 | `http://localhost:8002/v1` |
+| `EMBEDDING_MODEL` | 检索时使用的 Embedding 模型名 | `Qwen3-Embedding-0.6B` |
+| `VLM_DESCRIBE_MODEL` | Gradio 图片诊断时的视觉模型名 | `Qwen3-VL-2B-Instruct` |
 
 ---
 
@@ -356,6 +382,173 @@ curl http://localhost:8002/v1/embeddings \
 
 灌库幂等，可重复执行；模型/维度/服务地址记录在 `data/vector_store/embedding_fingerprint.json`，与本次配置不一致时脚本会拒绝写入并提示 `--rebuild`。
 
+**当前灌库结果（2026-10-10）**
+
+| Collection | 条数 | 说明 |
+| --- | --- | --- |
+| `text_chunks` | 6992 | 原始 7568 块，其中 576 个空文本纯图片块自动跳过 |
+| `images` | 3872 | chunks 实际引用的唯一图片去重数（磁盘 8521 个文件含未引用/重名文件） |
+
+灌库时原始文本会随向量一起存入 Chroma（documents 字段），检索可直接拿到正文，无需回读 chunks.jsonl；损坏图片计数跳过，不中断流程。
+
+**第 3 步：检索使用**
+
+```python
+import sys
+sys.path.insert(0, '.')
+from src import vector_store as vs
+from src.embedding_client import (
+    RemoteTextEmbedder, LocalImageEmbedder, DEFAULT_QUERY_INSTRUCTION
+)
+
+client = vs.get_client()
+
+# 文本检索：查询侧必须加 Qwen3 官方检索指令（灌库侧不加），
+# 不加指令检索质量会明显下降
+text_coll = vs.get_collection(client, vs.TEXT_SPEC)
+text_emb = RemoteTextEmbedder(concurrency=8)
+query_vec = text_emb.encode(
+    ["金鱼白点病怎么治疗"], instruction=DEFAULT_QUERY_INSTRUCTION
+)[0]
+result = vs.query_topk(text_coll, query_vec, topk=3)
+for dist, meta, doc in zip(result["distances"][0], result["metadatas"][0],
+                           result["documents"][0]):
+    print(1 - dist, meta["book"], doc[:80])
+
+# 图片检索：Chinese-CLIP 文本与图片在同一 768 维空间，查询不加额外指令
+img_coll = vs.get_collection(client, vs.IMAGE_SPEC)
+img_emb = LocalImageEmbedder()
+img_query_vec = img_emb.encode_query("鱼身上长白色小点")
+img_result = vs.query_topk(img_coll, img_query_vec, topk=3)
+for dist, meta in zip(img_result["distances"][0], img_result["metadatas"][0]):
+    print(1 - dist, meta["source_book"], meta["caption"] or meta["file"])
+```
+
+实测效果：「金鱼白点病怎么治疗」Top-1 cos≈0.86，命中专用药/升温 30~32℃ 治疗；「绿萝叶子发黄怎么办」命中浇水过多/老叶正常脱落；图片查询「鱼身上长白色小点」命中热带鱼图鉴。
+
+**已知注意点**
+
+- Chroma 1.5.x 批量写入时偶发 `InternalError: Error in compaction`（后台异步 compaction 与写入冲突），`upsert_batched` 已内置 6 次指数退避重试，灌库过程中出现后自动恢复，无需手工干预。
+- Qwen3-Embedding 的 Swift 服务**每次请求只接受单条文本**，灌库靠 `--concurrency` 多线程提速；该服务单请求延迟约 1.4s，全量灌库约 10 分钟。
+- `video_segments` 仅预留 collection 名，暂无视频数据，脚本不会创建。
+
+### 3.5 Gradio 网页界面：`script/gradio_app.py`（方案 4.2 / 应用层）
+
+在命令行 Agent 之外提供网页界面，支持多轮对话与图片诊断。
+
+#### 启动
+
+```bash
+cd /remote-home/sunxiaoting/ybkong/swift
+/remote-home/LLM/miniconda3/envs/swift/bin/python script/gradio_app.py
+# 自定义端口 / 公网分享
+/remote-home/LLM/miniconda3/envs/swift/bin/python script/gradio_app.py --port 7861
+# ... --share
+```
+
+浏览器打开 `http://<服务器IP>:7860`（服务器内网直连，如 `http://172.17.0.13:7860`）。需先启动对话模型服务（8000/8001）；使用图片诊断时还需 Embedding 服务（8002，见 3.4）。
+
+#### 远程访问（SSH 端口隧道）
+
+界面跑在服务器上、未对公网开放时，在**自己的电脑**上执行：
+
+```bash
+ssh -4 -p 20077 -L 127.0.0.1:7861:localhost:7860 root@10.60.150.94
+```
+
+含义：登录服务器（端口 20077），并把本机 `127.0.0.1:7861` 转发到服务器上的 `localhost:7860`（Gradio 默认端口）。保持该终端不要关闭，然后在本机浏览器打开：
+
+```
+http://127.0.0.1:7861
+```
+
+> 注意端口对应关系：浏览器访问的是**本机 7861**，Gradio 仍监听服务器的 **7860**，两者由 `-L` 映射。若启动时用了 `--port 7861`，则隧道右侧也要改成 `localhost:7861`，本机侧另选一个不冲突的端口即可。
+> 临时公网演示也可在启动时加 `--share`，由 Gradio 生成 72 小时有效的 `gradio.live` 链接，无需隧道。
+
+#### 界面操作
+
+| 区域 | 用法 |
+| --- | --- |
+| 中间对话区 | 展示完整多轮对话；在底部输入框打字，**回车**或点「发送」提交 |
+| 输入框右侧「上传图片」 | 可选，上传病鱼/病花照片；只发图不打字时自动按「请帮我诊断这张图片」处理；发送后图片会显示在对话气泡中 |
+| 「发送」/「清空对话」按钮 | 提交问题 / 一键清空对话记录与已上传图片 |
+| 右侧「领域」单选 | 自动 / 养鱼 / 养花，图片与知识库检索时可按领域过滤，不确定就保持「自动」 |
+| 「允许联网搜索」勾选框 | 默认关闭（只查 7 本书知识库，快且带来源）；勾选后追加 web_search / web_deep_search / read_webpage / 百科等在线工具，知识库不足时联网兜底，但速度更慢 |
+| 「状态」框 | 实时显示处理进度：① 视觉模型正在识别图片 → ② 正在用识别结果检索知识库 → ③ Agent 正在检索推理 → 完成 |
+| 右下「本次直接检索来源」 | 图片诊断时展示本次直接命中的书籍资料（《书名》·章节·页码）；Agent 自己调用工具得到的引用直接写在回答正文里 |
+
+#### 功能与交互
+
+| 功能 | 说明 |
+| --- | --- |
+| 多轮对话 | 界面保留完整历史，随提问一并带给 Agent，支持追问 |
+| 图片上传诊断 | 上传病鱼/病花图片后：① VLM 描述客观症状（只描述可见现象，不下治疗结论）→ ② 用描述到向量库检索 4 条相关文本与 3 张相似图鉴 → ③ 证据连同问题交 Agent 出带引用的诊断方案；VLM 故障时自动降级为纯文字问答，不会卡死 |
+| 来源展示 | 侧边栏列出本次直接检索到的来源（《书名》·章节·页码），Agent 回答中的关键论断也标注引用 |
+
+界面背后的检索逻辑封装在 `src/rag_retriever.py`：`RAGRetriever` 直接读取 Chroma 的 `text_chunks` / `images` collection，提供 `search_text` 与 `search_images_by_text`；对外暴露两个 Agent 工具 `rag_search_text`、`rag_search_image`。向量库未就绪时界面仍可启动，工具返回友好提示。BM25 混合检索与 Rerank 属于方案 4.2 后续工作，已在 `hybrid_search_text` 预留入口。
+
+> 说明：当前网页界面走的是经典 `ReActAgent + RAG_TOOLS` 路线（工具集与是否联网见 `script/gradio_app.py` 的 `get_agent`）；命令行 `main.py` 使用的是新版 Agent 编排层 `CareAgent`（意图路由 / 领域工具裁剪 / 高风险安全提示 / 会话滚动摘要），这些能力暂未接入网页界面。
+
+### 3.6 爬虫工程：`crawler/`（方案 3.2.2）
+
+独立的 Scrapy 工程，覆盖方案规划的五个站点，爬取结果经质量管道处理后输出。
+
+#### 工程结构
+
+```
+crawler/
+├── scrapy.cfg
+└── care_spider/
+    ├── settings.py          # 爬虫礼仪：遵守 robots、请求间隔 2.5s、自动节流、低并发
+    ├── items.py             # 统一数据结构 CarePostItem
+    ├── pipelines.py         # 清洗 → 质量打分 → 去重 → JSONL 导出
+    ├── middlewares.py
+    └── spiders/
+        ├── discuz.py        # Discuz! 通用基类（ZNDS/CTA 共用）
+        ├── znds.py          # ZNDS 养鱼论坛
+        ├── cta.py           # CTA 南美水族
+        ├── tieba.py         # 百度贴吧
+        ├── iyanghua.py      # 爱养花
+        └── mlcscs.py        # 家庭养花大全
+```
+
+#### 可用 Spider 与采集策略
+
+| Spider | 站点 | 采集策略 |
+| --- | --- | --- |
+| `znds` | yu.znds.com | 9 个版块全量（站点约 2700 主题，不设列表门槛）+ portal 门户精选文章 |
+| `cta` | bbs.tropica.cn | P0 水草核心版块，列表级质量筛选：加精/置顶恒收，否则需回复 ≥50 或浏览 ≥1 万 |
+| `tieba` | tieba.baidu.com | 默认观赏鱼/热带鱼/金鱼吧，可通过 `-a bars=` 指定贴吧与领域 |
+| `iyanghua` | iyanghua.com | CrawlSpider 规则自动发现百科与栽培文章，多候选正文容器容错解析 |
+| `mlcscs` | mlcscs.com | 同上，站点小（数百篇）可全量 |
+
+Discuz! 通用基类负责：forum 首页按版块名发现 fid → 版块列表翻页与质量筛选 → 帖子详情解析（楼主正文 + 前 N 楼回复 + 附件原图）；portal 门户按栏目发现并解析精选文章。
+
+#### 运行命令
+
+```bash
+cd /remote-home/sunxiaoting/ybkong/swift/crawler
+
+scrapy list                                # 查看全部 spider
+
+# 试水：ZNDS 每版块只翻 2 页
+scrapy crawl znds -a max_list_pages=2
+
+# 正式采集
+scrapy crawl znds                          # ZNDS 论坛 + 门户
+scrapy crawl cta                           # CTA P0 版块 + 质量门槛
+scrapy crawl cta -a min_replies=100        # 命令行调整门槛
+scrapy crawl tieba -a bars="观赏鱼,金鱼"
+scrapy crawl tieba -a bars="兰花,绿萝" -a domain=flower
+scrapy crawl mlcscs                        # 站点小可直接全量
+```
+
+#### 数据管道与输出
+
+每条记录依次经过：文本清洗（去样板/广告行、字段归一）→ 质量打分（正文充实度、有效回复、加精/置顶、回复/浏览量加权）→ URL 与正文 10-gram 相似度去重 → 导出。正文过短且无有效回复的低质内容直接丢弃。
+
+结果按站点写入 `data/crawled/<站点>/items_<时间戳>.jsonl`，字段包含来源、版块、标题、作者、发布时间、正文、图片、回复楼层、加精/置顶标记、质量分等，可作为知识库增量（清洗分块后灌库）。
+
 ---
 
 ## 四、目录结构
@@ -364,22 +557,29 @@ curl http://localhost:8002/v1/embeddings \
 swift/
 ├── main.py                          # ReAct 智能体入口（交互对话）
 ├── 多模态RAG-Agent智能养护助手方案.md  # 完整方案设计
+├── 待办.md                           # 方案组件缺口清单与建设计划
 ├── src/
 │   ├── react_agent.py               # ReAct Agent 框架 + ChatLLM（主备端点自动切换）
 │   ├── agent_tools.py               # 工具集：搜索/读网页/深度搜索/天气/百科/花草养护
 │   ├── embedding_client.py          # 4.1 Qwen3-Embedding 远程编码器 + Chinese-CLIP 本地图片编码器
-│   └── vector_store.py              # 4.1 Chroma collection schema / upsert / 模型指纹
+│   ├── vector_store.py              # 4.1 Chroma collection schema / upsert / 模型指纹
+│   └── rag_retriever.py             # 4.2 RAG 检索封装（文本检索/以文搜图 + Agent 工具）
 ├── script/
 │   ├── process_books.py             # 3.2.1 书籍 PDF/EPUB 处理流水线
 │   ├── web_search_pipeline.py       # 3.2.4 网页搜索（全文抓取+过滤）流水线
 │   ├── build_vector_store.py        # 4.1 向量库灌库
+│   ├── gradio_app.py                # Gradio 网页界面（多轮对话+图片诊断）
 │   └── train.sh
+├── crawler/                         # 3.2.2 Scrapy 爬虫工程
+│   ├── scrapy.cfg
+│   └── care_spider/                 # 配置/Item/管道 + 五个站点 Spider
 └── data/
     ├── fish/                        # 养鱼原始书籍（PDF/EPUB）
     ├── flower/                      # 养花原始书籍（PDF/EPUB）
     ├── processed/                   # 书籍处理产物（full.md / chunks.jsonl / images/）
     ├── vector_store/                # Chroma 向量库（chroma/ + embedding_fingerprint.json）
     ├── web_cache/                   # 网页搜索缓存（pages/search/pipeline/images/runs）
+    ├── crawled/                     # 爬虫输出（按站点分目录的 JSONL）
     └── 文件处理.md                   # 书籍处理报告
 ```
 

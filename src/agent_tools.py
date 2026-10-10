@@ -484,13 +484,16 @@ def web_deep_search(query: str, max_pages: int = 5) -> str:
         _sys.path.insert(0, str(repo_root))
     try:
         from script.web_search_pipeline import format_for_agent, run_pipeline
+        # 依赖（trafilatura/ddgs）可能在 run_pipeline 执行内部才被导入，
+        # 执行期缺包也要给模型友好提示，而不是暴露原始异常让它误判为可自行安装
+        result = run_pipeline(query, max_pages=max(3, min(int(max_pages), 8)))
     except ImportError as exc:
         return (
             "网页深度搜索依赖未安装，请在 swift 环境执行：\n"
             "  pip install trafilatura ddgs\n"
-            f"（导入失败：{exc}）。在此之前可先用 web_search 获取链接与摘要。"
+            f"（导入失败：{exc}）。你无法自行安装任何软件；请直接改用 web_search "
+            "获取链接与摘要，或基于已有资料用 Final Answer 回答。"
         )
-    result = run_pipeline(query, max_pages=max(3, min(int(max_pages), 8)))
     return format_for_agent(result)
 
 

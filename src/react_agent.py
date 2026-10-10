@@ -48,6 +48,12 @@ _FULLWIDTH_MAP = str.maketrans(
     {"“": '"', "”": '"', "‘": "'", "’": "'", "：": ":", "，": ","}
 )
 
+# 小模型想结束时偶尔不写 Final Answer，而是虚构这些“结束工具”
+_FINAL_ACTION_ALIASES = {
+    "finalize_answer", "final_answer", "finalanswer", "finish",
+    "final", "done", "answer", "give_final_answer", "submit_answer",
+}
+
 
 def _balanced_slice(text: str, start: int, open_ch: str, close_ch: str) -> Optional[str]:
     """从 ``start`` 处的开括号起，截取第一个括号平衡的子串（识别字符串与转义）。"""
@@ -171,7 +177,13 @@ class ReActAgent:
         若 ``llm`` 带有可写的 ``verbose`` 属性（如 :class:`ChatLLM`），会一并打开
         其候选切换日志。
     system_prompt:
-        可选的自定义系统提示词；为空时使用内置 ReAct 模板。
+        可选的自定义系统提示词；为空时使用内置 ReAct 模板（自定义时也会自动
+        追加 ReAct 输出协议段）。
+    tool_call_limits:
+        工具族调用预算：``{正则: 次数}``，凡工具名匹配任一正则的调用合并计数，
+        超限后不再执行并回喂“必须立即 Final Answer”的 Observation。
+        例如 ``{r"^(search_text|web_search)$": 3}`` 表示这两个搜索工具合计最多 3 次，
+        用于在框架层强制小模型不要反复换词搜索。
     """
 
     def __init__(
@@ -181,19 +193,29 @@ class ReActAgent:
         max_iterations: int = 5,
         verbose: bool = False,
         system_prompt: Optional[str] = None,
+        tool_call_limits: Optional[Dict[str, int]] = None,
     ) -> None:
         if max_iterations < 1:
             raise ValueError("max_iterations 必须 >= 1")
         self.llm = llm
         self.max_iterations = max_iterations
         self.verbose = verbose
+        # 预编译工具族预算正则；执行期对命中的工具名合并计数
+        self.tool_call_limits = [
+            (re.compile(pattern), int(limit)) for pattern, limit in (tool_call_limits or {}).items()
+        ]
 
         wrapped = [_as_tool(t) for t in (tools or [])]
         names = [t.name for t in wrapped]
         if len(names) != len(set(names)):
             raise ValueError(f"工具名称重复: {names}")
         self.tools: Dict[str, Tool] = {t.name: t for t in wrapped}
-        self.system_prompt = system_prompt or self._default_system_prompt()
+        # 自定义 prompt 也必须追加 ReAct 输出协议（格式/规则/工具清单）
+        self.system_prompt = (
+            self._with_protocol(system_prompt, self._react_protocol())
+            if system_prompt
+            else self._default_system_prompt()
+        )
 
         # 联动打开 LLM 侧的切换日志（仅对提供 verbose 属性的客户端生效）
         if verbose and hasattr(self.llm, "verbose"):
@@ -202,10 +224,20 @@ class ReActAgent:
             except Exception:
                 pass
 
+        # 最近一次 run 的结构化轨迹（Thought/Action/Observation/Final Answer），
+        # 供编排层组装引用、安全提示与评估导出
+        self.trace: List[Dict[str, Any]] = []
+
     # ------------------------------------------------------------------ #
     # Prompt
     # ------------------------------------------------------------------ #
-    def _default_system_prompt(self) -> str:
+    def _react_protocol(self) -> str:
+        """ReAct 输出协议段（格式 + 规则 + 工具清单）。
+
+        无论使用默认 prompt 还是外部传入的自定义 system prompt，都必须带上这一段，
+        否则小模型不知道 Thought/Action/Final Answer 的输出约定，容易自行发明
+        ``finalize_answer`` 之类的伪工具。
+        """
         if self.tools:
             tool_block = "\n".join(
                 f"- {t.name}: {t.description or '（无描述）'}" for t in self.tools.values()
@@ -215,8 +247,7 @@ class ReActAgent:
             tool_block = "（当前没有提供任何工具）"
             tool_names = "（无）"
 
-        return f"""你可以通过反复的推理（Reasoning）与行动（Acting）来回答问题。\
-严格使用下面的格式输出，每次只输出下一步：
+        return f"""严格使用下面的 ReAct 格式输出，每次只输出下一步：
 
 Question: 用户提出的问题
 Thought: 你对当前情况的分析，以及下一步该做什么
@@ -230,18 +261,52 @@ Final Answer: 给用户的最终回答
 规则：
 1. 每轮必须先输出 Thought，然后要么输出 Action + Action Input，要么直接输出 Final Answer。
 2. 不要编造 Observation，Observation 由系统在工具执行后提供。
-3. 信息足够后立刻用 Final Answer 结束，不要做多余的工具调用。
+3. 信息足够后立刻用“Final Answer:”结束，不要做多余的工具调用；
+   不存在 finalize_answer / finish 之类的工具，结束只能写 Final Answer。
 4. 如果上一轮格式解析失败，请按上述格式重新输出。
 5. 不要用完全相同的参数重复调用同一个工具：结果不相关时换一组不同关键词/参数
    （同义词、更具体或更简短的说法）；连续两次都拿不到相关结果，就直接用
    Final Answer 如实说明没查到，不要继续循环。
+6. 搜索/检索类工具（web_search、search_text、web_deep_search 等）累计最多调用 3 次：
+   仍无足够资料时，也要基于已获得的结果与你的常识给出当前最佳回答、说明依据与局限，
+   立即用 Final Answer 结束，严禁反复换关键词继续搜索。
+7. 你不能在回答过程中向用户追问：不存在“询问用户/ask_user”之类的工具，
+   Action 只能是上方列出的工具名；需要更多信息时，直接基于常见情况作答，
+   并在 Final Answer 里说明假设与建议用户补充的信息。
 
 可用工具：
 {tool_block}"""
 
+    def _default_system_prompt(self) -> str:
+        return (
+            "你可以通过反复的推理（Reasoning）与行动（Acting）来回答问题。\n\n"
+            + self._react_protocol()
+        )
+
+    @staticmethod
+    def _with_protocol(system_prompt: Optional[str], protocol: str) -> str:
+        """外部自定义 prompt 也要拼上 ReAct 协议段。"""
+        if not system_prompt:
+            return protocol
+        return f"{system_prompt.rstrip()}\n\n{protocol}"
+
     # ------------------------------------------------------------------ #
     # 解析与工具执行
     # ------------------------------------------------------------------ #
+    @staticmethod
+    def _extract_alias_answer(raw_input: str) -> str:
+        """从“伪结束工具”的 Action Input 中提取最终答案正文。"""
+        parsed = parse_action_input(raw_input)
+        if parsed is _RAW_TEXT:
+            return raw_input
+        if isinstance(parsed, dict):
+            for key in ("final_answer", "answer", "result", "response", "text", "content"):
+                value = parsed.get(key)
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
+            return json.dumps(parsed, ensure_ascii=False)
+        return str(parsed)
+
     @staticmethod
     def _parse_response(text: str) -> Dict[str, Any]:
         """解析模型一轮输出。
@@ -266,11 +331,27 @@ Final Answer: 给用户的最终回答
 
         if not action_matches:
             return {"type": "error", "reason": "未找到 `Action:` 或 `Final Answer:` 字段"}
-        if not input_labels:
-            return {"type": "error", "reason": "找到 `Action:` 但缺少 `Action Input:` 字段"}
 
         action_match = action_matches[-1]
         action = action_match.group(1).strip()
+
+        # 兼容小模型偏差：想结束时不写 Final Answer，而是调用虚构的
+        # finalize_answer/finish/done 等“工具”，此时把其输入内容当作最终答案
+        if action.lower() in _FINAL_ACTION_ALIASES:
+            if not input_labels:
+                # 没有 Action Input 时，取 Action 行之后的全部文本
+                tail = text[action_match.end() :].strip()
+                return {"type": "final", "answer": tail}
+            input_label = input_labels[-1]
+            next_observation = re.search(r"\n\s*Observation\s*:", text[input_label.end() :])
+            input_end = (
+                input_label.end() + next_observation.start() if next_observation else len(text)
+            )
+            raw_input = text[input_label.end() : input_end].strip()
+            return {"type": "final", "answer": ReActAgent._extract_alias_answer(raw_input)}
+
+        if not input_labels:
+            return {"type": "error", "reason": "找到 `Action:` 但缺少 `Action Input:` 字段"}
 
         # Action Input 取最后一个标签，内容截到其后第一个 Observation 标签之前
         input_label = input_labels[-1]
@@ -295,7 +376,11 @@ Final Answer: 给用户的最终回答
     def _call_tool(self, name: str, raw_input: str) -> str:
         tool = self.tools.get(name)
         if tool is None:
-            return f"错误：工具 `{name}` 不存在，可用工具为: {list(self.tools)}"
+            return (
+                f"错误：工具 `{name}` 不存在，可用工具为: {list(self.tools)}。"
+                "你只能调用上述工具，不能运行 shell/pip 命令或安装软件；"
+                "请改用列出的工具，或直接用 Final Answer 回答。"
+            )
 
         args: tuple = ()
         kwargs: Dict[str, Any] = {}
@@ -336,16 +421,32 @@ Final Answer: 给用户的最终回答
     # ------------------------------------------------------------------ #
     # 主循环
     # ------------------------------------------------------------------ #
-    def run(self, query: str) -> str:
-        """对 ``query`` 执行 ReAct 循环，返回 Final Answer 文本。"""
-        messages: List[Dict[str, str]] = [
+    def run(self, query: str, history: Optional[List[Dict[str, Any]]] = None) -> str:
+        """对 ``query`` 执行 ReAct 循环，返回 Final Answer 文本。
+
+        Parameters
+        ----------
+        query:
+            本轮用户问题。
+        history:
+            可选的历史消息（OpenAI 风格 dict 列表，role/content），由外部会话记忆注入；
+            为 ``None`` 时行为与旧版完全一致（单轮对话）。
+        """
+        self.trace = []
+        messages: List[Dict[str, Any]] = [
             {"role": "system", "content": self.system_prompt},
-            {"role": "user", "content": f"Question: {query}"},
         ]
+        for past in history or []:
+            if isinstance(past, dict) and past.get("role") in ("user", "assistant", "system"):
+                messages.append({"role": past["role"], "content": past.get("content", "")})
+        messages.append({"role": "user", "content": f"Question: {query}"})
 
         last_response = ""
         # 记录本次 run 已执行过的 (工具, 参数)，防止模型反复调用同一工具同一参数
         seen_calls = set()
+        # 连续“无进展”计数：解析失败 / 工具不存在 / 重复调用 / 预算拦截均计入，
+        # 成功执行一次工具即清零；达到阈值后强制模型收尾，防止原地打转耗尽轮次
+        stall_count = 0
         for iteration in range(1, self.max_iterations + 1):
             if self.verbose:
                 print(f"\n===== Iteration {iteration}/{self.max_iterations} =====", flush=True)
@@ -360,11 +461,15 @@ Final Answer: 给用户的最终回答
                 if self.verbose:
                     self._log("Thought", "(直接给出最终答案)")
                     self._log("Final Answer", parsed["answer"])
+                self.trace.append({"type": "final", "iteration": iteration, "answer": parsed["answer"]})
                 return parsed["answer"]
 
             if parsed["type"] == "error":
                 if self.verbose:
                     self._log("Parse Error", parsed["reason"])
+                self.trace.append(
+                    {"type": "parse_error", "iteration": iteration, "reason": parsed["reason"]}
+                )
                 messages.append(
                     {
                         "role": "user",
@@ -374,6 +479,10 @@ Final Answer: 给用户的最终回答
                         ),
                     }
                 )
+                stall_count += 1
+                forced = self._maybe_force_final(messages, stall_count, iteration)
+                if forced is not None:
+                    return forced
                 continue
 
             # parsed["type"] == "action"
@@ -386,7 +495,26 @@ Final Answer: 给用户的最终回答
                 self._log("Action Input", action_input)
 
             call_key = (action, re.sub(r"\s+", "", action_input))
-            if call_key in seen_calls:
+            repeated = call_key in seen_calls
+            # 工具族预算：该工具所属族已调用次数达到上限 → 不再执行，强制收尾
+            budget_limit: Optional[int] = None
+            for pattern, limit in self.tool_call_limits:
+                used = sum(1 for name, _ in seen_calls if pattern.search(name))
+                if pattern.search(action) and used >= limit:
+                    budget_limit = limit
+                    break
+            budget_blocked = budget_limit is not None
+            tool_missing = action not in self.tools
+            if budget_blocked:
+                observation = (
+                    f"搜索/检索类工具累计调用已达上限（{budget_limit} 次），"
+                    "再次调用不会被执行。请立即停止调用任何搜索/检索工具，"
+                    "基于已有的 Observation 与你的常识，直接用 Final Answer 给出当前最佳回答："
+                    "先给可执行的处理步骤，再说明依据与资料局限；确实没有依据的内容不要编造。"
+                )
+                if self.verbose:
+                    self._log("Observation", f"（工具族预算已用尽）{observation}")
+            elif repeated:
                 # 重复调用不再执行，回喂明确纠偏，强制模型换思路或直接作答
                 observation = (
                     f"你已经用完全相同的参数调用过 `{action}`（{action_input}），"
@@ -400,14 +528,95 @@ Final Answer: 给用户的最终回答
                 observation = self._call_tool(action, action_input)
                 if self.verbose:
                     self._log("Observation", observation)
+            stalled = budget_blocked or repeated or tool_missing
+            stall_count = stall_count + 1 if stalled else 0
+            self.trace.append(
+                {
+                    "type": "action",
+                    "iteration": iteration,
+                    "thought": thought,
+                    "action": action,
+                    "action_input": action_input,
+                    "observation": observation,
+                    "repeated": repeated,
+                    "budget_blocked": budget_blocked,
+                    "tool_missing": tool_missing,
+                }
+            )
             messages.append(
                 {"role": "user", "content": f"Observation: {observation}"}
             )
+            forced = self._maybe_force_final(messages, stall_count, iteration)
+            if forced is not None:
+                return forced
 
         return (
             f"[已达到最大迭代次数 {self.max_iterations}，未能得到 Final Answer] "
             f"模型最后一次输出:\n{last_response}"
         )
+
+    # ------------------------------------------------------------------ #
+    # 卡死保护：连续无进展时强制模型收尾
+    # ------------------------------------------------------------------ #
+    _STALL_LIMIT = 2
+    _FORCE_FINAL_MESSAGE = (
+        "系统强制提示：你已连续多轮没有取得任何新进展。现在禁止再调用任何工具，"
+        "也禁止向用户提问。请直接输出 Final Answer，基于已有的 Observation 给出当前最佳回答：\n"
+        "- 先给可执行的处理步骤；信息不足就明确说明你的假设；\n"
+        "- 标注已有资料的来源与局限；\n"
+        "- 结尾用一句话提示用户补充哪些信息可以获得更有针对性的建议。\n"
+        "请立即以“Final Answer:”开头输出，不要输出 Action。"
+    )
+
+    def _maybe_force_final(
+        self,
+        messages: List[Dict[str, Any]],
+        stall_count: int,
+        iteration: int,
+    ) -> Optional[str]:
+        """连续无进展达到阈值时，做一次“强制收尾”调用。
+
+        模型若给出 Final Answer 则正常返回；若仍输出动作，则尽力从其输出中
+        提取可用文本作为兜底答案，保证不把卡死循环暴露给用户。返回 ``None``
+        表示尚未达到阈值、继续正常循环。
+        """
+        if stall_count < self._STALL_LIMIT:
+            return None
+
+        messages.append({"role": "user", "content": self._FORCE_FINAL_MESSAGE})
+        if self.verbose:
+            print("\n[卡死保护] 连续无进展，强制模型输出 Final Answer", flush=True)
+        response = self.llm(messages).strip()
+        messages.append({"role": "assistant", "content": response})
+        parsed = self._parse_response(response)
+
+        if parsed["type"] == "final" and parsed["answer"].strip():
+            answer = parsed["answer"].strip()
+            self.trace.append(
+                {"type": "final", "iteration": iteration, "answer": answer, "forced": True}
+            )
+            return answer
+
+        # 强制后仍不按格式收尾：剥离 Thought/Action 行，取剩余正文兜底
+        fallback = re.sub(
+            r"^\s*(Thought|Action(?:\s+Input)?)\s*:.*$",
+            "",
+            response,
+            flags=re.MULTILINE,
+        ).strip()
+        if len(fallback) < 20:
+            fallback = (
+                "抱歉，我暂时没能基于现有资料整理出可靠结论。建议你补充以下信息后再问一次："
+                "鱼的品种与规格、鱼缸大小、水温/pH 等水质参数、症状出现时间与具体表现"
+                "（植物问题则补充品种、摆放光照位置、浇水频率）。"
+            )
+        self.trace.append(
+            {"type": "final", "iteration": iteration, "answer": fallback, "forced": True,
+             "raw_response": response}
+        )
+        if self.verbose:
+            self._log("Final Answer(兜底)", fallback)
+        return fallback
 
 
 class ChatLLM:
