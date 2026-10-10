@@ -34,6 +34,7 @@ if str(REPO_ROOT) not in sys.path:
 
 import gradio as gr  # noqa: E402
 
+from src.log_setup import configure_logging  # noqa: E402
 from src.react_agent import ChatLLM, ReActAgent  # noqa: E402
 from src.rag_retriever import (  # noqa: E402
     RAGRetriever,
@@ -345,6 +346,7 @@ def build_ui() -> gr.Blocks:
 
 
 def main() -> None:
+    configure_logging()
     parser = argparse.ArgumentParser(description="Gradio 对话界面")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=7860)

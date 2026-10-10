@@ -11,6 +11,7 @@
 
 import argparse
 
+from src.log_setup import configure_logging
 from src.orchestrator import build_care_agent
 from src.react_agent import ChatLLM, ReActAgent
 from src.agent_tools import ALL_TOOLS
@@ -73,6 +74,7 @@ def run_legacy() -> None:
 
 
 def main() -> None:
+    configure_logging()
     parser = argparse.ArgumentParser(description="智能养护助手对话入口")
     parser.add_argument("--legacy", action="store_true", help="使用旧版单轮 ReAct 入口")
     parser.add_argument(

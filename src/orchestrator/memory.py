@@ -9,11 +9,14 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Callable, Dict, List, Optional
 
 from ..react_agent import LLMFn
 from .prompts import SUMMARIZE_PROMPT
 from .schema import AgentMessage
+
+logger = logging.getLogger(__name__)
 
 # 摘要器：输入 (旧摘要, 待并入的 OpenAI 风格消息列表)，返回新摘要
 Summarizer = Callable[[str, List[Dict[str, str]]], str]
@@ -67,7 +70,12 @@ class ConversationMemory:
             new_summary = self.summarizer(self.summary, [m.to_llm() for m in dropped])
             if new_summary and new_summary.strip():
                 self.summary = new_summary.strip()
-        except Exception:  # noqa: BLE001 - 摘要只是增强，失败不能影响主链路
+        except Exception as exc:  # 摘要只是增强，失败不能影响主链路，但要留日志
+            logger.warning(
+                "会话历史滚动摘要失败，本次旧消息直接丢弃: %s: %s",
+                type(exc).__name__,
+                str(exc)[:200],
+            )
             return
 
     def openai_history(self) -> List[Dict[str, str]]:

@@ -21,17 +21,28 @@ from __future__ import annotations
 
 import inspect
 import json
+import logging
 import os
 import re
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Union
 from urllib.parse import urlparse
 
+logger = logging.getLogger(__name__)
+
 # LLM 协议：输入 OpenAI 风格消息列表，返回文本
 LLMFn = Callable[[List[Dict[str, str]]], str]
 
 _OBSERVATION_MAX_CHARS = 2000
 _REASON_MAX_CHARS = 120
+# 日志中长文本（query / 模型原始输出 / 工具参数）的截断长度
+_LOG_FIELD_MAX_CHARS = 500
+
+
+def _clip(text: Any, limit: int = _LOG_FIELD_MAX_CHARS) -> str:
+    """把日志字段截断到固定长度，防止超长模型输出撑爆日志文件。"""
+    rendered = str(text).replace("\n", "\\n")
+    return rendered if len(rendered) <= limit else rendered[:limit] + f"...（共 {len(rendered)} 字符）"
 
 # 默认候选：ms-swift 多卡部署，主 2B-Instruct(8000) / 备 4B-Instruct(8001)，均为非思考模型
 # model id 以服务端 GET /v1/models 的返回为准（swift deploy 默认不带 "Qwen/" 前缀）
@@ -401,6 +412,13 @@ Final Answer: 给用户的最终回答
                 args = (parsed,)
             result = tool(*args, **kwargs)
         except Exception as exc:  # 工具异常不应打断整个 Agent 循环
+            logger.warning(
+                "工具 `%s` 执行出错（已把错误回喂模型）: %s: %s",
+                name,
+                type(exc).__name__,
+                _clip(exc, 200),
+                exc_info=exc,
+            )
             return f"工具 `{name}` 执行出错: {type(exc).__name__}: {exc}"
 
         observation = str(result)
@@ -440,6 +458,7 @@ Final Answer: 给用户的最终回答
             if isinstance(past, dict) and past.get("role") in ("user", "assistant", "system"):
                 messages.append({"role": past["role"], "content": past.get("content", "")})
         messages.append({"role": "user", "content": f"Question: {query}"})
+        logger.info("ReAct run 开始: query=%r, max_iterations=%d", _clip(query, 100), self.max_iterations)
 
         last_response = ""
         # 记录本次 run 已执行过的 (工具, 参数)，防止模型反复调用同一工具同一参数
@@ -447,6 +466,9 @@ Final Answer: 给用户的最终回答
         # 连续“无进展”计数：解析失败 / 工具不存在 / 重复调用 / 预算拦截均计入，
         # 成功执行一次工具即清零；达到阈值后强制模型收尾，防止原地打转耗尽轮次
         stall_count = 0
+        # 与 stall_count 同步的连续停滞原因（成功执行一次工具即清空），
+        # 触发强制收尾时随 WARNING 日志一起输出，方便定位模型卡在哪类问题上
+        stall_reasons: List[str] = []
         for iteration in range(1, self.max_iterations + 1):
             if self.verbose:
                 print(f"\n===== Iteration {iteration}/{self.max_iterations} =====", flush=True)
@@ -462,11 +484,18 @@ Final Answer: 给用户的最终回答
                     self._log("Thought", "(直接给出最终答案)")
                     self._log("Final Answer", parsed["answer"])
                 self.trace.append({"type": "final", "iteration": iteration, "answer": parsed["answer"]})
+                logger.info("ReAct run 正常结束: 第 %d 轮给出 Final Answer", iteration)
                 return parsed["answer"]
 
             if parsed["type"] == "error":
                 if self.verbose:
                     self._log("Parse Error", parsed["reason"])
+                logger.info(
+                    "第 %d 轮模型输出解析失败: %s；原始输出=%r",
+                    iteration,
+                    parsed["reason"],
+                    _clip(response, 200),
+                )
                 self.trace.append(
                     {"type": "parse_error", "iteration": iteration, "reason": parsed["reason"]}
                 )
@@ -480,7 +509,8 @@ Final Answer: 给用户的最终回答
                     }
                 )
                 stall_count += 1
-                forced = self._maybe_force_final(messages, stall_count, iteration)
+                stall_reasons.append(f"第{iteration}轮解析失败（{parsed['reason']}）")
+                forced = self._maybe_force_final(messages, stall_count, iteration, stall_reasons)
                 if forced is not None:
                     return forced
                 continue
@@ -506,6 +536,13 @@ Final Answer: 给用户的最终回答
             budget_blocked = budget_limit is not None
             tool_missing = action not in self.tools
             if budget_blocked:
+                logger.info(
+                    "第 %d 轮工具族预算拦截: action=%s, input=%r, 上限=%d 次",
+                    iteration,
+                    action,
+                    _clip(action_input, 200),
+                    budget_limit,
+                )
                 observation = (
                     f"搜索/检索类工具累计调用已达上限（{budget_limit} 次），"
                     "再次调用不会被执行。请立即停止调用任何搜索/检索工具，"
@@ -515,6 +552,12 @@ Final Answer: 给用户的最终回答
                 if self.verbose:
                     self._log("Observation", f"（工具族预算已用尽）{observation}")
             elif repeated:
+                logger.info(
+                    "第 %d 轮重复调用拦截: action=%s, input=%r",
+                    iteration,
+                    action,
+                    _clip(action_input, 200),
+                )
                 # 重复调用不再执行，回喂明确纠偏，强制模型换思路或直接作答
                 observation = (
                     f"你已经用完全相同的参数调用过 `{action}`（{action_input}），"
@@ -524,12 +567,30 @@ Final Answer: 给用户的最终回答
                 if self.verbose:
                     self._log("Observation", f"（重复调用已拦截）{observation}")
             else:
+                if tool_missing:
+                    logger.warning(
+                        "第 %d 轮模型调用了不存在的工具: %r（可用工具: %s），input=%r",
+                        iteration,
+                        action,
+                        list(self.tools),
+                        _clip(action_input, 200),
+                    )
                 seen_calls.add(call_key)
                 observation = self._call_tool(action, action_input)
                 if self.verbose:
                     self._log("Observation", observation)
             stalled = budget_blocked or repeated or tool_missing
-            stall_count = stall_count + 1 if stalled else 0
+            if stalled:
+                stall_count += 1
+                if budget_blocked:
+                    stall_reasons.append(f"第{iteration}轮预算拦截（{action}）")
+                elif repeated:
+                    stall_reasons.append(f"第{iteration}轮重复调用（{action}）")
+                else:
+                    stall_reasons.append(f"第{iteration}轮工具不存在（{action}）")
+            else:
+                stall_count = 0
+                stall_reasons = []
             self.trace.append(
                 {
                     "type": "action",
@@ -546,10 +607,23 @@ Final Answer: 给用户的最终回答
             messages.append(
                 {"role": "user", "content": f"Observation: {observation}"}
             )
-            forced = self._maybe_force_final(messages, stall_count, iteration)
+            forced = self._maybe_force_final(messages, stall_count, iteration, stall_reasons)
             if forced is not None:
                 return forced
 
+        self.trace.append(
+            {
+                "type": "max_iterations",
+                "iteration": self.max_iterations,
+                "last_response": last_response,
+            }
+        )
+        logger.error(
+            "ReAct run 达到最大迭代次数 %d 仍未得到 Final Answer，返回兜底文本；"
+            "模型最后一次输出=%r",
+            self.max_iterations,
+            _clip(last_response),
+        )
         return (
             f"[已达到最大迭代次数 {self.max_iterations}，未能得到 Final Answer] "
             f"模型最后一次输出:\n{last_response}"
@@ -573,6 +647,7 @@ Final Answer: 给用户的最终回答
         messages: List[Dict[str, Any]],
         stall_count: int,
         iteration: int,
+        stall_reasons: Optional[List[str]] = None,
     ) -> Optional[str]:
         """连续无进展达到阈值时，做一次“强制收尾”调用。
 
@@ -583,6 +658,14 @@ Final Answer: 给用户的最终回答
         if stall_count < self._STALL_LIMIT:
             return None
 
+        reasons = "；".join(stall_reasons or []) or "(未记录具体停滞原因)"
+        logger.warning(
+            "[卡死保护] 连续 %d 轮无有效工具调用（%s），第 %d 轮后发起一次"
+            "“强制 Final Answer”调用",
+            stall_count,
+            reasons,
+            iteration,
+        )
         messages.append({"role": "user", "content": self._FORCE_FINAL_MESSAGE})
         if self.verbose:
             print("\n[卡死保护] 连续无进展，强制模型输出 Final Answer", flush=True)
@@ -595,24 +678,39 @@ Final Answer: 给用户的最终回答
             self.trace.append(
                 {"type": "final", "iteration": iteration, "answer": answer, "forced": True}
             )
+            logger.warning(
+                "[卡死保护] 强制收尾调用后模型配合给出 Final Answer（第 %d 轮）",
+                iteration,
+            )
             return answer
 
         # 强制后仍不按格式收尾：剥离 Thought/Action 行，取剩余正文兜底
-        fallback = re.sub(
+        stripped = re.sub(
             r"^\s*(Thought|Action(?:\s+Input)?)\s*:.*$",
             "",
             response,
             flags=re.MULTILINE,
         ).strip()
-        if len(fallback) < 20:
+        used_canned_fallback = len(stripped) < 20
+        if used_canned_fallback:
             fallback = (
                 "抱歉，我暂时没能基于现有资料整理出可靠结论。建议你补充以下信息后再问一次："
                 "鱼的品种与规格、鱼缸大小、水温/pH 等水质参数、症状出现时间与具体表现"
                 "（植物问题则补充品种、摆放光照位置、浇水频率）。"
             )
+        else:
+            fallback = stripped
         self.trace.append(
             {"type": "final", "iteration": iteration, "answer": fallback, "forced": True,
              "raw_response": response}
+        )
+        logger.error(
+            "[卡死保护] 强制收尾调用后模型仍不输出 Final Answer，已优雅兜底返回"
+            "（第 %d 轮，兜底来源: %s）；模型原始输出=%r，兜底答案=%r",
+            iteration,
+            "固定话术" if used_canned_fallback else "从模型输出剥离",
+            _clip(response),
+            _clip(fallback, 200),
         )
         if self.verbose:
             self._log("Final Answer(兜底)", fallback)
@@ -759,12 +857,12 @@ class ChatLLM:
                 if not self._is_retryable(exc) or is_last:
                     raise
                 next_candidate = self._targets[index + 1][0]
-                if self.verbose:
-                    print(
-                        f"[LLM] 候选 {self._endpoint_label(candidate)} 请求失败"
-                        f"({self._short_reason(exc)})，切换 {self._endpoint_label(next_candidate)}",
-                        flush=True,
-                    )
+                logger.warning(
+                    "[LLM] 候选 %s 请求失败（%s），切换 %s",
+                    self._endpoint_label(candidate),
+                    self._short_reason(exc),
+                    self._endpoint_label(next_candidate),
+                )
 
         # 理论上不会走到这里（最后一个候选失败已在循环内 raise）
         raise last_exc  # type: ignore[misc]

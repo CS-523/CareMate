@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -32,6 +33,8 @@ from .schema import (
     RISK_NORMAL,
     RouteDecision,
 )
+
+logger = logging.getLogger(__name__)
 
 # 规则侧辅域激活阈值：第二个领域需出现至少这么多次关键词才算“强信号”，
 # 避免“鱼缸里能水培绿萝吗”这类只提了一嘴的词误触发双领域。
@@ -182,11 +185,20 @@ class IntentRouter:
         ]
         try:
             raw = self.llm(messages)
-        except Exception:  # noqa: BLE001 - 路由失败必须安静回退，不能打断主流程
+        except Exception as exc:  # 路由失败必须安静回退，不能打断主流程，但要留日志
+            logger.warning(
+                "LLM 路由调用失败，回退关键词规则路由: %s: %s",
+                type(exc).__name__,
+                str(exc)[:200],
+            )
             return None
 
         parsed = parse_action_input(raw)
         if parsed is _RAW_TEXT or not isinstance(parsed, dict):
+            logger.info(
+                "LLM 路由输出无法解析为 JSON 对象，回退关键词规则路由；原始输出=%.200s",
+                raw.replace("\n", "\\n") if isinstance(raw, str) else raw,
+            )
             return None
         return self._validate_llm_output(parsed, rule_domains, rule_scores)
 
