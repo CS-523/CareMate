@@ -44,11 +44,25 @@ def _clip(text: Any, limit: int = _LOG_FIELD_MAX_CHARS) -> str:
     rendered = str(text).replace("\n", "\\n")
     return rendered if len(rendered) <= limit else rendered[:limit] + f"...（共 {len(rendered)} 字符）"
 
-# 默认候选：ms-swift 多卡部署，主 2B-Instruct(8000) / 备 4B-Instruct(8001)，均为非思考模型
+# 默认候选：ms-swift 多卡部署，主 4B-Instruct(8001) / 备 2B-Instruct(8000)，均为非思考模型
+# 4B 推理与工具调用更稳，作为默认；2B 仅在 4B 端点不可用时兜底
 # model id 以服务端 GET /v1/models 的返回为准（swift deploy 默认不带 "Qwen/" 前缀）
 _DEFAULT_CANDIDATES = (
-    ("Qwen3-VL-2B-Instruct", "http://localhost:8000/v1"),
     ("Qwen3-VL-4B-Instruct", "http://localhost:8001/v1"),
+    ("Qwen3-VL-2B-Instruct", "http://localhost:8000/v1"),
+)
+
+# 收尾/兜底时必须遵守的证据诚信约束（防止小模型编造书名、跨物种套用治疗参数）
+_EVIDENCE_INTEGRITY_RULES = (
+    "必须遵守：\n"
+    "- 严格区分本地知识库与联网各自查到了什么，不要把弱相关片段说成权威依据；\n"
+    "- 只能引用 Observation 中真实出现过的来源（书名/网页链接），"
+    "严禁虚构任何书名、文献或链接；\n"
+    "- 严禁把一个物种的治疗参数套用到另一物种（例如把鱼类白点病的"
+    "升温 30~32℃ 用于乌龟），疾病不同也不得混用疗法；\n"
+    "- 若本地知识库与联网都未查到对症资料，直接如实说明"
+    "「本地知识库和联网搜索均未找到可靠资料」，只给谨慎的一般性建议"
+    "（如隔离、观察、改善环境）并建议咨询专业兽医，不要编造具体治疗步骤。"
 )
 
 # 防御性剥离 <think>...</think> 思考链（Instruct 正常不会输出）
@@ -480,6 +494,25 @@ Final Answer: 给用户的最终回答
             parsed = self._parse_response(response)
 
             if parsed["type"] == "final":
+                # 小模型偶发 "Final Answer:" 后没有正文：不当作成功，
+                # 回喂要求补全后重试
+                if not parsed["answer"]:
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "Observation: 你写的 Final Answer 后面没有正文，"
+                                "答案为空。请重新输出：以 Final Answer: 开头，"
+                                "并在同一行之后紧接着写完整的回答内容，不要留空。"
+                            ),
+                        }
+                    )
+                    stall_count += 1
+                    stall_reasons.append(f"第{iteration}轮 Final Answer 为空")
+                    forced = self._maybe_force_final(messages, stall_count, iteration, stall_reasons)
+                    if forced is not None:
+                        return forced
+                    continue
                 if self.verbose:
                     self._log("Thought", "(直接给出最终答案)")
                     self._log("Final Answer", parsed["answer"])
@@ -546,8 +579,8 @@ Final Answer: 给用户的最终回答
                 observation = (
                     f"搜索/检索类工具累计调用已达上限（{budget_limit} 次），"
                     "再次调用不会被执行。请立即停止调用任何搜索/检索工具，"
-                    "基于已有的 Observation 与你的常识，直接用 Final Answer 给出当前最佳回答："
-                    "先给可执行的处理步骤，再说明依据与资料局限；确实没有依据的内容不要编造。"
+                    "基于已有的 Observation 直接用 Final Answer 作答：\n"
+                    f"{_EVIDENCE_INTEGRITY_RULES}"
                 )
                 if self.verbose:
                     self._log("Observation", f"（工具族预算已用尽）{observation}")
@@ -635,10 +668,10 @@ Final Answer: 给用户的最终回答
     _STALL_LIMIT = 2
     _FORCE_FINAL_MESSAGE = (
         "系统强制提示：你已连续多轮没有取得任何新进展。现在禁止再调用任何工具，"
-        "也禁止向用户提问。请直接输出 Final Answer，基于已有的 Observation 给出当前最佳回答：\n"
-        "- 先给可执行的处理步骤；信息不足就明确说明你的假设；\n"
-        "- 标注已有资料的来源与局限；\n"
-        "- 结尾用一句话提示用户补充哪些信息可以获得更有针对性的建议。\n"
+        "也禁止向用户提问。请直接输出 Final Answer，基于已有的 Observation 作答：\n"
+        "- 信息充分就给可执行步骤；信息不足就明确说明假设；\n"
+        "- 结尾用一句话提示用户补充哪些信息可以获得更有针对性的建议；\n"
+        f"{_EVIDENCE_INTEGRITY_RULES}\n"
         "请立即以“Final Answer:”开头输出，不要输出 Action。"
     )
 
@@ -731,8 +764,8 @@ class ChatLLM:
     ----------
     models:
         单个模型名 / :class:`ModelCandidate`，或它们组成的列表。``None`` 时使用
-        默认主备候选：``Qwen3-VL-2B-Instruct@localhost:8000`` 与
-        ``Qwen3-VL-4B-Instruct@localhost:8001``。
+        默认主备候选：``Qwen3-VL-4B-Instruct@localhost:8001``（主）与
+        ``Qwen3-VL-2B-Instruct@localhost:8000``（备）。
     base_url:
         候选未单独指定 ``base_url`` 时的全局默认值。
     """

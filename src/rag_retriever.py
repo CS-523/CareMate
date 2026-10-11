@@ -29,6 +29,13 @@ CHROMA_DIR = REPO_ROOT / "data" / "vector_store" / "chroma"
 TEXT_COLLECTION = "text_chunks"
 IMAGE_COLLECTION = "images"
 
+# 文本检索相关度（cosine）分档：用于自动判断"知识库是否真正覆盖"
+# - >= STRONG：高置信命中，可直接作为回答依据
+# - WEAK ~ STRONG：弱相关，可能只是沾边（别的物种/别的疾病），需 Agent 判断
+# - < WEAK：基本不相关
+TEXT_STRONG_SCORE = 0.75
+TEXT_WEAK_SCORE = 0.55
+
 
 class VectorStoreUnavailable(RuntimeError):
     """向量库尚未建立或依赖未安装。"""
@@ -294,7 +301,8 @@ def rag_search_text(question: str, domain: str = "") -> str:
     参数 question 为要检索的问题；domain 为领域过滤，"fish"=只查养鱼书籍、
     "flower"=只查养花书籍，留空表示两个领域都查。
     返回若干资料片段，每条末尾标注书名/章节/页码，回答时必须引用这些来源。
-    知识库没有查到时会明确提示，此时可再用 web_deep_search 联网补充。
+    工具会自动按相关度判断覆盖情况：若没有高置信命中（最高相关度偏低），
+    会明确提示"知识库可能未覆盖"，此时应再用 web_search/web_deep_search 联网补充。
     """
     retriever = RAGRetriever.shared()
     try:
@@ -302,11 +310,36 @@ def rag_search_text(question: str, domain: str = "") -> str:
     except VectorStoreUnavailable as exc:
         return f"本地知识库暂不可用：{exc}"
     if not hits:
-        return f"知识库中没有检索到与 {question!r} 相关的内容，可改用 web_deep_search 联网搜索。"
-    lines = [f"从知识库检索到 {len(hits)} 条相关资料："]
-    for i, hit in enumerate(hits, 1):
+        return (f"知识库中没有检索到与 {question!r} 相关的内容"
+                "（可改用 web_search / web_deep_search 联网搜索）。")
+
+    top_score = hits[0].score
+    strong = [h for h in hits if h.score >= TEXT_STRONG_SCORE]
+    weak = [h for h in hits if TEXT_WEAK_SCORE <= h.score < TEXT_STRONG_SCORE]
+
+    # 没有高置信命中：自动识别为"知识库可能未覆盖"，提示 Agent 判断后联网
+    if not strong:
+        lines = [
+            f"知识库中【没有高置信命中】，最高相关度仅 {top_score:.2f}"
+            f"（高置信阈值 {TEXT_STRONG_SCORE:.2f}）。",
+            "请判断下面的片段是否真正回答了用户问题：若只是别的物种、别的疾病"
+            "或泛泛沾边（例如问乌龟却查到龙鱼），说明知识库未覆盖，"
+            "应改用 web_search/web_deep_search 联网搜索，不要直接拿这些片段下结论。",
+        ]
+        shown = (weak or hits)[:3]
+        lines.append(f"\n以下是仅有的弱相关片段（{len(shown)} 条，仅供判断）：")
+        for i, hit in enumerate(shown, 1):
+            lines.append(f"\n[{i}] 相关度 {hit.score:.2f}｜{hit.citation()}")
+            lines.append(hit.text)
+        return "\n".join(lines)
+
+    lines = [f"从知识库检索到 {len(strong)} 条高相关资料："]
+    for i, hit in enumerate(strong, 1):
         lines.append(f"\n[{i}] 相关度 {hit.score:.2f}｜{hit.citation()}")
         lines.append(hit.text)
+    if weak:
+        lines.append(f"\n（另有 {len(weak)} 条弱相关片段，相关度 "
+                     f"{weak[0].score:.2f}~，已省略）")
     return "\n".join(lines)
 
 

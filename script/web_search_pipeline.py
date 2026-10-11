@@ -68,7 +68,7 @@ if str(REPO_ROOT) not in sys.path:
 
 DEFAULT_CACHE_DIR = REPO_ROOT / "data" / "web_cache"
 
-SEARCH_TIMEOUT = 8            # 搜索接口超时（秒）
+SEARCH_TIMEOUT = 15           # 搜索接口超时（秒，经代理访问 DuckDuckGo 需放宽）
 FETCH_TIMEOUT = 10            # 网页抓取超时（秒），方案要求 10 秒
 FETCH_RETRIES = 1             # 失败重试次数，方案要求重试 1 次
 CONCURRENCY = 4               # 全文抓取并发数，方案要求 3~5
@@ -301,11 +301,21 @@ def _search_searxng(query: str, max_results: int, base_url: str) -> List[SearchI
 
 
 def _search_ddgs(query: str, max_results: int) -> List[SearchItem]:
-    """DuckDuckGo（ddgs 库，免密钥）。"""
+    """DuckDuckGo（ddgs 库，免密钥）。经代理访问时偶发超时/限流，重试 1 次。"""
     from ddgs import DDGS
 
-    with DDGS(timeout=SEARCH_TIMEOUT) as ddgs:
-        rows = list(ddgs.text(query, region="cn-cn", max_results=max_results))
+    last_exc: Optional[Exception] = None
+    for attempt in range(2):
+        try:
+            with DDGS(timeout=SEARCH_TIMEOUT) as ddgs:
+                rows = list(ddgs.text(query, region="cn-cn", max_results=max_results))
+            break
+        except Exception as exc:  # noqa: BLE001 - 重试一次后交给上层降级
+            last_exc = exc
+            if attempt == 0:
+                time.sleep(1.5)
+    else:
+        raise last_exc  # type: ignore[misc]
     return [
         SearchItem(
             title=r.get("title", ""),
@@ -379,7 +389,17 @@ def search_one_query(
     if tavily_key and prefer_tavily:
         ordered.append(("tavily", lambda: _search_tavily(query, max_results, tavily_key)))
     ordered.append(("searxng", lambda: _search_searxng(query, max_results, searxng_url)))
-    ordered.append(("ddgs", lambda: _search_ddgs(query, max_results)))
+    # 国内直连 DuckDuckGo 被墙：仅在配置了代理或显式 DDGS_ALLOW_DIRECT=1 时启用，
+    # 否则跳过，避免每次搜索白白等待两轮超时
+    proxy_set = bool(
+        os.environ.get("http_proxy")
+        or os.environ.get("https_proxy")
+        or os.environ.get("HTTP_PROXY")
+        or os.environ.get("HTTPS_PROXY")
+    )
+    ddgs_enabled = proxy_set or os.environ.get("DDGS_ALLOW_DIRECT") == "1"
+    if ddgs_enabled:
+        ordered.append(("ddgs", lambda: _search_ddgs(query, max_results)))
     if tavily_key and not prefer_tavily:
         ordered.append(("tavily", lambda: _search_tavily(query, max_results, tavily_key)))
     ordered.append(("builtin", lambda: _search_builtin(query, max_results)))
@@ -411,7 +431,10 @@ def search_one_query(
         seen_urls.add(key)
         deduped.append(item)
 
-    if cache is not None and deduped:
+    # 只有当 Tavily/SearXNG/ddgs 等"好源"真正命中时才写缓存；
+    # 仅 builtin（360/Bing）兜底的结果不缓存，避免一次偶发降级污染 1 天
+    good_providers = {"tavily", "searxng", "ddgs"}
+    if cache is not None and deduped and any(p in good_providers for p in used):
         cache.set(cache_key, [asdict(x) for x in deduped], ttl_days=SEARCH_CACHE_TTL_DAYS)
     return deduped[:max_results], used, errors
 

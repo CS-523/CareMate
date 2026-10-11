@@ -190,13 +190,34 @@ def web_search(query: str, max_results: int = 5) -> str:
     拿到链接后如需全文，再调用 read_webpage。
     """
     max_results = max(1, min(int(max_results), 8))
+
+    # 优先走流水线多源（Tavily/SearXNG/ddgs，代理可用时即命中），
+    # 任何异常再退回内置 360/Bing，保证离线环境行为不变
+    try:
+        from script.web_search_pipeline import make_cache, search_one_query
+
+        items, used, _errors = search_one_query(
+            query, max_results=max_results, cache=make_cache()
+        )
+        if items:
+            lines = [
+                f"关键词：{query}，共 {len(items)} 条结果（搜索源：{','.join(used)}）："
+            ]
+            for i, item in enumerate(items[:max_results], 1):
+                lines.append(f"\n{i}. {item.title}\n   链接：{item.url}")
+                if item.snippet:
+                    lines.append(f"   摘要：{item.snippet}")
+            return "\n".join(lines)
+    except Exception:  # noqa: BLE001 - 流水线不可用时静默退回内置源
+        pass
+
     results = _web_search(query, max_results)
     if not results:
         return (
             f"没有搜索到与 {query!r} 相关的结果（搜索引擎可能暂时限流）。"
             "可换一组关键词重试；如果是查某个具体名词（人物/电影/植物/概念），改用 lookup_baike。"
         )
-    lines = [f"关键词：{query}，共 {len(results)} 条结果："]
+    lines = [f"关键词：{query}，共 {len(results)} 条结果（搜索源：builtin-360/bing）："]
     for i, (title, link, snippet) in enumerate(results, 1):
         lines.append(f"\n{i}. {title}\n   链接：{link}")
         if snippet:

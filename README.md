@@ -111,15 +111,17 @@ pip install playwright               # JS 渲染页面兜底（当前仅预留�
 
 | 变量名 | 作用 | 默认值 |
 | --- | --- | --- |
-| `OPENAI_BASE_URL` | 大模型 OpenAI 兼容端点 | `http://localhost:8000/v1`（自动故障切换到 8001） |
+| `OPENAI_BASE_URL` | 大模型 OpenAI 兼容端点 | 内置主备候选：`Qwen3-VL-4B-Instruct@8001`（主）→ `Qwen3-VL-2B-Instruct@8000`（备，自动故障切换） |
 | `OPENAI_API_KEY` | 模型服务密钥 | `EMPTY` |
 | `SEARXNG_URL` | 自建 SearXNG 地址 | `http://localhost:8080` |
+| `DDGS_ALLOW_DIRECT` | 设为 `1` 时即使无代理也尝试直连 DuckDuckGo（国内会超时，一般不用） | 未设置：仅检测到 `http_proxy/https_proxy` 时才启用 ddgs |
 | `TAVILY_API_KEY` | Tavily 免费 Key（tavily.com 注册） | 未设置则不使用 Tavily |
 | `WEB_CACHE_REDIS_URL` | 如 `redis://localhost:6379/0`，设置后缓存改走 Redis | 未设置则使用文件缓存 |
 | `MINERU_API_TOKEN` | MinerU 云端 OCR Key（扫描版 PDF 用） | 未设置时扫描版只标记不处理 |
 | `EMBEDDING_BASE_URL` | 检索时文本 Embedding 服务地址 | `http://localhost:8002/v1` |
 | `EMBEDDING_MODEL` | 检索时使用的 Embedding 模型名 | `Qwen3-Embedding-0.6B` |
-| `VLM_DESCRIBE_MODEL` | Gradio 图片诊断时的视觉模型名 | `Qwen3-VL-2B-Instruct` |
+| `VLM_DESCRIBE_MODEL` | Gradio 图片诊断时的视觉模型名 | `Qwen3-VL-4B-Instruct` |
+| `VLM_DESCRIBE_BASE_URL` | 图片诊断视觉模型端点 | `http://localhost:8001/v1` |
 
 ---
 
@@ -243,6 +245,8 @@ data 下 7 本书全部处理完成，共 **7568 个分块、3872 张图片**（
 > 《实用养鱼1000问》EPUB 内含 826 张完全相同的装饰占位图，已按 md5 自动去重，保留 6 张真实配图。详细统计与后续工作（图片过 VLM、术语纠错、质量分级、20 页人工抽检标准）见自动生成的处理报告 [data/文件处理.md](data/文件处理.md)。
 
 ### 3.3 网页搜索流水线：`script/web_search_pipeline.py`（方案 3.2.4）
+
+> 搜索源容错顺序：Tavily（需 Key）→ SearXNG（8080）→ DuckDuckGo（ddgs）→ 内置 360/Bing 兜底。当前网络下前三者默认不可用会自动降级到 builtin；需要外网（DuckDuckGo）时按 [5.1 节](#51-通过-ssh-反向隧道借用本机-clash-访问外网推荐免装代理) 配置 SSH 反向隧道代理，无需改代码。
 
 #### 命令行用法
 
@@ -473,21 +477,24 @@ http://127.0.0.1:7861
 | 输入框右侧「上传图片」 | 可选，上传病鱼/病花照片；只发图不打字时自动按「请帮我诊断这张图片」处理；发送后图片会显示在对话气泡中 |
 | 「发送」/「清空对话」按钮 | 提交问题 / 一键清空对话记录与已上传图片 |
 | 右侧「领域」单选 | 自动 / 养鱼 / 养花，图片与知识库检索时可按领域过滤，不确定就保持「自动」 |
-| 「允许联网搜索」勾选框 | 默认关闭（只查 7 本书知识库，快且带来源）；勾选后追加 web_search / web_deep_search / read_webpage / 百科等在线工具，知识库不足时联网兜底，但速度更慢 |
-| 「状态」框 | 实时显示处理进度：① 视觉模型正在识别图片 → ② 正在用识别结果检索知识库 → ③ Agent 正在检索推理 → 完成 |
-| 右下「本次直接检索来源」 | 图片诊断时展示本次直接命中的书籍资料（《书名》·章节·页码）；Agent 自己调用工具得到的引用直接写在回答正文里 |
+| 「允许联网搜索」勾选框 | 默认关闭。**无论是否勾选，系统都会先自动检索本地知识库**，并按最高相关度（阈值 0.75）判断是否覆盖：覆盖时直接据书籍作答（不联网，快）；未覆盖且勾选后，Agent 才调用 web_search / web_deep_search / read_webpage / 百科联网兜底，速度更慢 |
+| 「状态」框 | 实时显示处理进度：① 正在检索本地知识库 →（有图时）② 视觉模型识别图片 → ③ 知识库未覆盖时 Agent 联网 / 覆盖时直接生成回答 → 完成 |
+| 右下「本次直接检索来源」 | 展示本次自动检索命中的书籍资料（《书名》·章节·页码）；Agent 联网得到的引用直接写在回答正文里 |
 
 #### 功能与交互
 
 | 功能 | 说明 |
 | --- | --- |
 | 多轮对话 | 界面保留完整历史，随提问一并带给 Agent，支持追问 |
-| 图片上传诊断 | 上传病鱼/病花图片后：① VLM 描述客观症状（只描述可见现象，不下治疗结论）→ ② 用描述到向量库检索 4 条相关文本与 3 张相似图鉴 → ③ 证据连同问题交 Agent 出带引用的诊断方案；VLM 故障时自动降级为纯文字问答，不会卡死 |
-| 来源展示 | 侧边栏列出本次直接检索到的来源（《书名》·章节·页码），Agent 回答中的关键论断也标注引用 |
+| 图片上传诊断 | 上传病鱼/病花图片后：① VLM 描述客观症状（只描述可见现象，不下治疗结论）→ ② 用描述检索 3 张相似图鉴 → ③ 证据连同问题进入路由；VLM 故障时自动降级为纯文字问答，不会卡死 |
+| 确定性检索路由 | 每次提问系统先自动检索知识库（不依赖模型自觉），按最高 cosine 相关度分档：≥0.75 视为覆盖，直接据证据生成回答，无多余工具调用；<0.75 视为未覆盖，勾选联网则 Agent 上网查询，未勾选则基于弱相关资料谨慎作答并标注局限。模型偶发空回答、反复换词空转分别由「空 Final Answer 回喂重试」与「搜索类工具合计 3 次预算」兜底 |
+| 证据诚信约束 | 未覆盖/强制收尾时模型被明确要求：只引用真实出现过的书名或链接、不得虚构文献、不得把一个物种的疗法套到另一物种（如把鱼类升温加盐用于乌龟）；联网也查不到时如实说明「本地知识库和联网均未找到可靠资料」，只给隔离/观察/改善环境等谨慎建议并提示就医 |
+| 默认对话模型 | `Qwen3-VL-4B-Instruct`（8001，主，工具调用更稳），`Qwen3-VL-2B-Instruct`（8000）自动兜底；图片描述同样默认走 4B，可用 `VLM_DESCRIBE_MODEL` / `VLM_DESCRIBE_BASE_URL` 覆盖 |
+| 来源展示 | 侧边栏列出本次直接检索到的来源（《书名》·章节·页码），回答中的关键论断也标注引用 |
 
-界面背后的检索逻辑封装在 `src/rag_retriever.py`：`RAGRetriever` 直接读取 Chroma 的 `text_chunks` / `images` collection，提供 `search_text` 与 `search_images_by_text`；对外暴露两个 Agent 工具 `rag_search_text`、`rag_search_image`。向量库未就绪时界面仍可启动，工具返回友好提示。BM25 混合检索与 Rerank 属于方案 4.2 后续工作，已在 `hybrid_search_text` 预留入口。
+界面背后的检索逻辑封装在 `src/rag_retriever.py`：`RAGRetriever` 直接读取 Chroma 的 `text_chunks` / `images` collection，提供 `search_text` 与 `search_images_by_text`；`rag_search_text` 会自动按相关度分档（`TEXT_STRONG_SCORE=0.75`）并提示覆盖情况。向量库未就绪时界面仍可启动，工具返回友好提示。BM25 混合检索与 Rerank 属于方案 4.2 后续工作，已在 `hybrid_search_text` 预留入口。
 
-> 说明：当前网页界面走的是经典 `ReActAgent + RAG_TOOLS` 路线（工具集与是否联网见 `script/gradio_app.py` 的 `get_agent`）；命令行 `main.py` 使用的是新版 Agent 编排层 `CareAgent`（意图路由 / 领域工具裁剪 / 高风险安全提示 / 会话滚动摘要），这些能力暂未接入网页界面。
+> 说明：网页界面当前采用「确定性先检索 + 按覆盖情况路由」：覆盖 → 单次直接生成；未覆盖且允许联网 → `ReActAgent`（web 工具 + 3 次搜索预算，见 `script/gradio_app.py` 的 `get_agent`/`_direct_answer`）。命令行 `main.py` 使用的是新版 Agent 编排层 `CareAgent`（意图路由 / 领域工具裁剪 / 高风险安全提示 / 会话滚动摘要），这些能力暂未接入网页界面。
 
 ### 3.6 爬虫工程：`crawler/`（方案 3.2.2）
 
@@ -587,4 +594,94 @@ swift/
 
 ## 五、当前网络环境说明
 
-2026-10-09 实测：本机 SearXNG 尚未部署（8080 端口无服务），DuckDuckGo 直连超时，百度百科/知乎返回 403。网页搜索实际走内置 360 → Bing 源，可正常抓取全文。部署 SearXNG（方案 3.2.4 的 Docker 命令）或配置 Tavily Key 后，流水线会自动优先使用，无需改代码。
+2026-10-09 实测：本机 SearXNG 尚未部署（8080 端口无服务），DuckDuckGo 直连超时（ddgs 请求 startpage/duckduckgo 约 20s 后 TimeoutException），百度百科/知乎返回 403。网页搜索实际降级到内置 360 → Bing 源（日志中标注 `来源 builtin`），可正常抓取全文，但对长尾医疗类查询（如「乌龟白眼病治疗」）召回较差，只返回百科与泛文。
+
+搜索源的容错优先级（见 `script/web_search_pipeline.py` 的 `search_one_query`）：Tavily（需 `TAVILY_API_KEY` 且 prefer_tavily）→ SearXNG（`SEARXNG_URL`，默认 8080）→ DuckDuckGo（ddgs 库）→ builtin（360/Bing 兜底）。前序源失败或无结果时自动降级。**让 DuckDuckGo 可用（或部署 SearXNG、配置 Tavily）后，流水线会自动优先使用，无需改代码。**
+
+实现细节（2026-10-11）：
+
+- 轻量工具 `web_search` 与深度工具 `web_deep_search` 均按上述顺序多源检索；返回结果会标注实际命中源（如 `搜索源：ddgs` / `builtin-360/bing`）。
+- 国内直连 DuckDuckGo 被墙，**仅当 shell 中存在代理环境变量（`http_proxy/https_proxy`）或显式设置 `DDGS_ALLOW_DIRECT=1` 时才尝试 ddgs**，避免无代理时每次等待超时；ddgs 单次请求失败自动重试 1 次（超时 15s）。
+- 仅由 builtin 兜底得到的搜索列表**不写入缓存**，防止一次偶发降级被缓存 1 天（搜索列表缓存 TTL 为 1 天，正文缓存 7 天）；如需立即清掉历史降级结果：`rm -f data/web_cache/search/*.json`。
+- 代理必须在**启动 Gradio 服务的同一 shell** 中配置（环境变量只对子进程生效），并保留 `no_proxy=127.0.0.1,localhost`，否则本地 8000/8001/8002 推理请求会被错误地发往代理。
+
+### 5.1 通过 SSH 反向隧道借用本机 Clash 访问外网（推荐，免装代理）
+
+本机是 Windows + Clash Verge，通过 SSH 连接远程 Linux 服务器（`ssh root@10.60.150.94 -p 20077`）。可以用反向隧道让服务器经 Windows 上的 Clash 出网，**服务器上无需安装 Clash**。
+
+**第一步：确认 Clash Verge 的混合端口**
+
+打开 Windows 上的 Clash Verge，查看设置里的 **Mixed Port（混合端口）**，下面以 `7897` 为例，请替换成你自己的端口。
+
+**第二步：在 Windows PowerShell 建立反向隧道**
+
+另开一个新的 PowerShell 窗口（不是登录服务器后的 shell），执行：
+
+```powershell
+ssh -p 20077 -N -R 17890:127.0.0.1:7897 root@10.60.150.94
+```
+
+含义：把服务器端的 `127.0.0.1:17890` 经 SSH 隧道（端口 20077）转发到 Windows 的 `127.0.0.1:7897`（Clash 混合端口）。`-N` 表示只建隧道、不执行远程命令。
+
+> 这个 PowerShell 窗口必须**一直保持运行**；关掉窗口隧道即断开。可以用原来的 SSH 命令另开终端登录服务器操作。
+
+**第三步：在服务器上配置代理环境变量**
+
+登录服务器后执行：
+
+```bash
+export http_proxy=http://127.0.0.1:17890
+export https_proxy=http://127.0.0.1:17890
+export HTTP_PROXY="$http_proxy"
+export HTTPS_PROXY="$https_proxy"
+# 关键：本机模型/检索服务必须绕过代理，否则 8000/8001/8002 的请求会被发到 Clash 而失败
+export no_proxy="127.0.0.1,localhost,::1"
+export NO_PROXY="$no_proxy"
+```
+
+**第四步：验证**
+
+```bash
+# 外网连通性（返回 200/301 即成功）
+curl -I --connect-timeout 10 https://www.google.com
+curl -I --connect-timeout 10 https://duckduckgo.com
+
+# 验证 ddgs 搜索源（成功会打印若干标题；不再 TimeoutException）
+python - <<'PY'
+from ddgs import DDGS
+with DDGS() as d:
+    for r in d.text("乌龟白眼病怎么治疗", max_results=5):
+        print("-", r["title"])
+PY
+```
+
+**第五步：让程序走代理**
+
+代理只对**配置了上述环境变量的 shell 及其子进程**生效。因此 Gradio 服务 / 灌库 / 模型下载需要在这个 shell 里启动（或先 `export` 再启动）：
+
+```bash
+# 在已 export 代理变量的终端里
+modelscope download ...              # 需要外网的模型下载同理
+```
+
+**重启正在运行的 Gradio 服务使其走代理**（进程不会自动继承启动后才设置的环境变量，必须在带代理变量的 shell 中重新启动）：
+
+```bash
+tmux attach -t gradio
+# Ctrl+C 停掉旧服务，然后：
+export http_proxy=http://127.0.0.1:17890 https_proxy=http://127.0.0.1:17890
+export no_proxy="127.0.0.1,localhost,::1"
+python script/gradio_app.py
+```
+
+重启后联网提问，Agent 的搜索结果会标注 `搜索源：ddgs`（见 tmux 日志或界面轨迹）；标注 `builtin-360/bing` 则说明代理未生效、已降级到内置源。
+
+**如果仍然不通，按序排查**
+
+1. Clash Verge 实际混合端口不是 `7897`：在 Verge 设置里确认后替换命令中的端口；
+2. PowerShell 隧道窗口已关闭：重新执行第二步，保持窗口不关；
+3. 服务器端未监听 17890：`ss -ltn | grep 17890`，无输出说明隧道未建立；
+4. SSH 服务禁止远程端口转发：检查服务器 `/etc/ssh/sshd_config` 中 `AllowTcpForwarding`（需为 `yes`，默认通常允许），修改后 `systemctl restart sshd`；
+5. `Connection refused`：隧道没建好或端口不对；`curl` 能通但程序不通：确认程序是在 export 了代理变量的同一终端启动的，并检查 `no_proxy` 是否漏配导致本地服务被代理。
+
+> 取消代理：`unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` 即可（不影响已建立的隧道）。需要长期生效可把第三步的 export 写进 `~/.bashrc`，但**务必同时保留 `no_proxy`**，否则本地 Swift 推理服务会受影响。

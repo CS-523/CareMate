@@ -24,6 +24,7 @@ import argparse
 import base64
 import mimetypes
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -39,6 +40,7 @@ from src.react_agent import ChatLLM, ReActAgent  # noqa: E402
 from src.rag_retriever import (  # noqa: E402
     RAGRetriever,
     VectorStoreUnavailable,
+    TEXT_STRONG_SCORE,
 )
 
 # --------------------------------------------------------------------------- #
@@ -69,14 +71,33 @@ def get_agent(allow_web: bool) -> ReActAgent:
         )
 
         tools = list(RAG_TOOLS) + [_calculator]
+        system_prompt = None
+        limits = None
         if allow_web:
             tools += [web_search, web_deep_search, read_webpage, lookup_baike]
+            system_prompt = (
+                "你是养鱼养花智能养护助手，回答要有依据。\n"
+                "系统已先检索过本地书籍知识库并确认【未高置信命中】，检索片段已"
+                "随问题附上（只是弱相关，不要据此直接下结论），也不要再调用"
+                "rag_search_text / rag_search_image 重复检索。\n"
+                "请用 web_search / web_deep_search 联网查询权威资料，给出可执行步骤；"
+                "只引用真实出现在检索结果中的书名或网页链接。\n"
+                "诚信要求：不得虚构任何书名/文献/链接；不得把一个物种的治疗参数"
+                "套用到另一物种（如把鱼类升温疗法用于乌龟）；若联网也未查到对症"
+                "资料，必须如实说明「本地知识库和联网均未找到可靠资料」，只给"
+                "谨慎的一般性建议（隔离、观察、改善环境）并建议咨询专业兽医，"
+                "不要编造具体治疗步骤。"
+            )
+            # 搜索类工具（含知识库检索）合计最多 3 次，避免反复换词空转
+            limits = {r"^(rag_search_text|rag_search_image|web_search|web_deep_search)$": 3}
         llm = ChatLLM(max_tokens=1024, timeout=120)
         _AGENT_CACHE[allow_web] = ReActAgent(
             llm,
             tools=tools,
             max_iterations=6,
             verbose=True,
+            system_prompt=system_prompt,
+            tool_call_limits=limits,
         )
     return _AGENT_CACHE[allow_web]
 
@@ -90,8 +111,8 @@ def _vlm_describe_image(image_path: str) -> str:
     """调用 swift deploy 的 Qwen3-VL 端点描述图片，聚焦症状/品种等可观察细节。"""
     from openai import OpenAI
 
-    base_url = os.getenv("OPENAI_BASE_URL", "http://localhost:8000/v1")
-    model = os.getenv("VLM_DESCRIBE_MODEL", "Qwen3-VL-2B-Instruct")
+    base_url = os.getenv("VLM_DESCRIBE_BASE_URL", "http://localhost:8001/v1")
+    model = os.getenv("VLM_DESCRIBE_MODEL", "Qwen3-VL-4B-Instruct")
     mime = mimetypes.guess_type(image_path)[0] or "image/jpeg"
     with open(image_path, "rb") as f:
         b64 = base64.b64encode(f.read()).decode()
@@ -121,8 +142,47 @@ def _vlm_describe_image(image_path: str) -> str:
 
 
 # --------------------------------------------------------------------------- #
-# 证据组装：图片描述 → 向量库检索文本与图片
+# 证据组装：系统自动"先查知识库"，并按相关度自动判断覆盖情况（不依赖模型自觉）
 # --------------------------------------------------------------------------- #
+
+
+def _gather_text_evidence(
+    question: str,
+    domain: Optional[str],
+) -> Tuple[str, List[str], bool]:
+    """文本提问前的确定性知识库检索。
+
+    返回（证据文本，来源引用，知识库是否高置信覆盖）。
+    covered=False 时证据文本会显式标注，Agent 据此决定是否联网。
+    """
+    citations: List[str] = []
+    retriever = RAGRetriever.shared()
+    try:
+        hits = retriever.search_text(question, k=4, domain=domain)
+    except VectorStoreUnavailable as exc:
+        return (f"【知识库暂不可用：{exc}】", citations, False)
+    if not hits:
+        return "【知识库中未检索到相关内容】", citations, False
+
+    top = hits[0].score
+    covered = top >= TEXT_STRONG_SCORE
+    if covered:
+        head = (f"【知识库检索结果】已高置信命中（最高相关度 {top:.2f}，"
+                f"阈值 {TEXT_STRONG_SCORE:.2f}）：")
+        shown = [h for h in hits if h.score >= TEXT_STRONG_SCORE] or hits[:3]
+    else:
+        head = (f"【知识库检索结果】未高置信命中（最高相关度仅 {top:.2f}，"
+                f"阈值 {TEXT_STRONG_SCORE:.2f}），知识库可能未覆盖该问题。"
+                "请判断下列片段是否真正回答了问题：只是别的物种/疾病或泛泛沾边时，"
+                "请联网搜索，不要直接据此下结论。")
+        shown = hits[:3]
+
+    blocks = [head]
+    for i, hit in enumerate(shown, 1):
+        cite = hit.citation()
+        citations.append(cite)
+        blocks.append(f"\n[{i}] 相关度 {hit.score:.2f}｜{cite}\n{hit.text}")
+    return "\n".join(blocks), citations, covered
 
 
 def _gather_image_evidence(
@@ -130,20 +190,18 @@ def _gather_image_evidence(
     user_question: str,
     domain: Optional[str],
 ) -> Tuple[str, List[str]]:
-    """返回（证据文本，来源引用列表）。库未就绪时只返回图片描述。"""
+    """返回（图片证据文本，来源引用）。
+
+    文本知识库检索由 _gather_text_evidence 统一完成，此处只负责
+    VLM 图片描述 + 相似图片检索，避免重复检索。
+    """
     citations: List[str] = []
     blocks = [f"【图片识别结果】{image_desc}"]
     retriever = RAGRetriever.shared()
     try:
-        query = f"{image_desc} {user_question}".strip()
-        text_hits = retriever.search_text(query, k=4, domain=domain)
-        if text_hits:
-            blocks.append(f"\n【知识库中相关资料（{len(text_hits)} 条）】")
-            for i, hit in enumerate(text_hits, 1):
-                cite = hit.citation()
-                citations.append(cite)
-                blocks.append(f"\n[{i}] {cite}\n{hit.text}")
-        image_hits = retriever.search_images_by_text(image_desc, k=3, domain=domain)
+        image_hits = retriever.search_images_by_text(
+            f"{image_desc} {user_question}".strip(), k=3, domain=domain
+        )
         if image_hits:
             blocks.append(f"\n【相似病例/图鉴图片（{len(image_hits)} 张）】")
             for hit in image_hits:
@@ -154,7 +212,7 @@ def _gather_image_evidence(
                 blocks.append(f"- {caption}｜{cite}"
                               + (f"\n  关联正文：{context}" if context else ""))
     except VectorStoreUnavailable as exc:
-        blocks.append(f"\n（知识库暂未就绪：{exc}，请主要依据图片识别结果分析）")
+        blocks.append(f"\n（图片库暂未就绪：{exc}，请主要依据图片识别结果分析）")
     return "\n".join(blocks), citations
 
 
@@ -202,6 +260,43 @@ def _build_query(
     return "\n".join(pieces)
 
 
+def _direct_answer(question: str, evidence: str, low_confidence: bool = False) -> str:
+    """不走 ReAct 循环：直接让 LLM 基于已检索证据生成回答。
+
+    low_confidence=True 表示知识库未高置信覆盖，要求模型谨慎处理、
+    不得套用不相关资料；空回答自动重试一次。
+    """
+    llm = ChatLLM(max_tokens=1024, timeout=120)
+    caution = (
+        "注意：这些资料相关度较低，可能并未真正覆盖用户问题"
+        "（例如物种/疾病不同）。请严格遵守：只有资料确实对症时才引用；"
+        "不得虚构任何书名或文献；不得把一个物种的治疗参数套用到另一物种"
+        "（例如把鱼类白点病的升温疗法用于乌龟）。若资料不对症，请直接说明"
+        "「本地知识库未找到对症资料」，只给谨慎的一般性建议并建议开启联网"
+        "搜索或咨询专业人士，不要编造具体治疗步骤。"
+        if low_confidence
+        else ""
+    )
+    system = (
+        "你是养鱼养花智能养护助手。以下是系统从本地书籍知识库检索到的资料。"
+        f"{caution}"
+        "请基于资料回答用户问题：给出可执行步骤，关键论断用括号标注书名来源；"
+        "资料中没有的内容不要编造。直接输出回答正文。"
+    )
+    user = f"参考资料：\n{evidence}\n\n用户问题：{question}"
+    for _ in range(2):
+        raw = llm([
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ]).strip()
+        # 兼容模型偶尔自己加的 Final Answer 前缀
+        m = re.search(r"Final Answer\s*:\s*", raw)
+        ans = raw[m.end():].strip() if m else raw
+        if ans:
+            return ans
+    return "抱歉，暂时无法生成有效回答，请稍后重试或换个问法。"
+
+
 # --------------------------------------------------------------------------- #
 # Gradio 事件
 # --------------------------------------------------------------------------- #
@@ -235,24 +330,41 @@ def respond(
     history = history + [{"role": "user", "content": user_content}]
     yield history, "正在分析，请稍候 …", ""
 
-    # 2) 图片：VLM 描述 + 知识库证据
-    evidence = ""
+    # 2) 系统自动先查文本知识库（确定性步骤，不依赖模型是否想查）
+    evidence_parts: List[str] = []
     citations: List[str] = []
+    yield history, "① 正在检索本地知识库 …", ""
+    text_evidence, text_cites, covered = _gather_text_evidence(message, domain)
+    evidence_parts.append(text_evidence)
+    citations.extend(text_cites)
+
+    # 3) 图片：VLM 描述 + 相似图片
     if image:
         try:
-            yield history, "① 视觉模型正在识别图片 …", ""
+            yield history, "② 视觉模型正在识别图片 …", _format_citations(citations)
             desc = _vlm_describe_image(image)
-            yield history, "② 正在用识别结果检索知识库 …", ""
-            evidence, citations = _gather_image_evidence(desc, message, domain)
+            yield history, "正在检索相似图片 …", _format_citations(citations)
+            image_evidence, image_cites = _gather_image_evidence(desc, message, domain)
+            evidence_parts.append(image_evidence)
+            citations.extend(image_cites)
         except Exception as exc:  # noqa: BLE001 - VLM 故障不阻断文字问答
-            evidence = (f"【图片识别失败】视觉模型暂时不可用（{type(exc).__name__}: {exc}），"
-                        "请仅凭文字资料分析，或稍后重试图片诊断。")
+            evidence_parts.append(
+                f"【图片识别失败】视觉模型暂时不可用（{type(exc).__name__}: {exc}），"
+                "请仅凭文字资料分析，或稍后重试图片诊断。"
+            )
 
-    # 3) Agent 推理
-    yield history, "③ Agent 正在检索推理 …", _format_citations(citations)
-    agent = get_agent(allow_web)
-    query = _build_query(message, history, evidence)
-    answer = agent.run(query)
+    # 4) 按知识库覆盖情况确定性路由（不依赖模型自觉）
+    evidence = "\n\n".join(p for p in evidence_parts if p)
+    if covered:
+        yield history, "③ 正在基于知识库资料生成回答 …", _format_citations(citations)
+        answer = _direct_answer(message, evidence)
+    elif allow_web:
+        yield history, "③ 知识库未覆盖，Agent 正在联网检索 …", _format_citations(citations)
+        agent = get_agent(True)
+        answer = agent.run(_build_query(message, history, evidence))
+    else:
+        yield history, "③ 知识库未覆盖，基于现有资料谨慎作答 …", _format_citations(citations)
+        answer = _direct_answer(message, evidence, low_confidence=True)
 
     history = history + [{"role": "assistant", "content": answer}]
     yield history, "完成。", _format_citations(citations)
