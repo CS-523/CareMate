@@ -142,6 +142,9 @@ class AgentResult:
     steps: List[Dict[str, Any]] = field(default_factory=list)
     plan: Any = None
     reflection_rounds: int = 0
+    # 可在对话区渲染的书籍图鉴（DeterministicRAGStrategy 产出）；
+    # 每项形如 {"path","caption","cite","score"}，纯文本 ReAct 路径恒为空
+    display_images: List[Dict[str, Any]] = field(default_factory=list)
 
 
 # --------------------------------------------------------------------------- #

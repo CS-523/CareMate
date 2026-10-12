@@ -12,18 +12,30 @@ Synthesize → Reflect），并在 :class:`~src.orchestrator.CareAgent` 中按
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Optional, Protocol
+from typing import Any, Callable, Dict, List, Optional, Protocol
 
 from ..react_agent import LLMFn, ReActAgent, Tool
 from .memory import ConversationMemory, UserProfile
 from .prompts import CHITCHAT_SYSTEM_PROMPT, compose_system_prompt
+from .rag_answer import build_web_react_agent, direct_answer
+from .rag_evidence import (
+    gather_text_evidence,
+)
 from .registry import DomainBundle, RISK_SENSITIVE
 from .schema import (
     AgentRequest,
     AgentResult,
     INTENT_CHITCHAT,
     RISK_HIGH,
+    RequestContextData,
     RouteDecision,
+    bind_context,
+)
+from .vision import (
+    gather_image_evidence,
+    pick_image_query,
+    search_display_images,
+    vlm_describe_image,
 )
 
 # 《书名》 · 章节 · 第 N 页 形态的引用（章节/页码段可有可无）
@@ -138,3 +150,152 @@ class ReActStrategy:
             safety_warnings=safety_warnings,
             steps=steps,
         )
+
+
+def build_user_query(question: str, history_text: str = "", evidence: str = "") -> str:
+    """组装交给联网 Agent 的最终问题：历史上下文 + 证据 + 当前问题。"""
+    pieces: List[str] = []
+    if history_text.strip():
+        pieces.append(f"对话历史（供你理解上下文，不要重复回答旧问题）：\n{history_text}")
+    if evidence:
+        pieces.append(evidence)
+    pieces.append(
+        f"用户当前问题：{question}\n\n"
+        "请基于以上资料给出可执行的诊断与处理步骤，关键论断必须标注来源；"
+        "涉及用药/翻缸/换土等操作要提示风险。"
+    )
+    return "\n".join(pieces)
+
+
+class DeterministicRAGStrategy:
+    """确定性检索分流策略（原 Gradio 内联流程，阶段二迁入编排层）。
+
+    步骤与迁移前的 ``script/gradio_app.py`` 完全一致：
+    1) 系统先做确定性文本检索，按最高相关度（``TEXT_STRONG_SCORE``=0.75）
+       判定知识库是否覆盖；
+    2) 若本轮带图片：VLM 客观描述 → 描述检索相似图鉴；VLM 故障不阻断文字问答；
+    3) 覆盖 → 直接据证据生成（不调任何工具）；未覆盖且允许联网 → ReAct 联网；
+       未覆盖且不联网 → 基于弱证据谨慎作答；
+    4) 文字提问且覆盖时，先抽具体品种名再配品种图鉴。
+
+    与 :class:`ReActStrategy` 共用同一 ``run(...)`` 关键字主参数，额外通过
+    可选 kwargs 接收图片/联网/状态回调，CareAgent 门面不调用也不受影响。
+    """
+
+    def run_events(  # noqa: PLR0913 - 与策略接口对齐，附加入口相关参数
+        self,
+        *,
+        request: AgentRequest,
+        decision: RouteDecision,
+        bundle: DomainBundle,
+        memory: Optional[ConversationMemory] = None,
+        profile: Optional[UserProfile] = None,
+        llm: LLMFn,
+        # —— 确定性 RAG 专用可选参数 ——
+        allow_web: bool = False,
+        image_path: Optional[str] = None,
+        domain: Optional[str] = None,
+        history_text: str = "",
+        web_agent_factory: Optional[Callable[[], ReActAgent]] = None,
+    ):
+        """生成器：先产出若干 ``{"kind":"status","text","citations"}`` 事件，
+        最后产出一个 ``{"kind":"result","result": AgentResult}``。
+
+        Gradio 逐事件转成流式 yield；CLI/测试可用 :meth:`run` 取最终结果。
+        ``web_agent_factory`` 仅在真正进入联网分支时惰性调用（便于复用缓存 Agent）。
+        """
+        def status(text: str, cites: List[str]) -> Dict[str, Any]:
+            return {"kind": "status", "text": text, "citations": list(cites)}
+
+        citations: List[str] = []
+        display_images: List[Dict[str, Any]] = []
+        evidence_parts: List[str] = []
+        agent: Optional[ReActAgent] = None
+
+        # 1) 确定性文本知识库检索
+        yield status("① 正在检索本地知识库 …", citations)
+        text_evidence, text_cites, covered = gather_text_evidence(request.text, domain)
+        evidence_parts.append(text_evidence)
+        citations.extend(text_cites)
+
+        # 2) 图片：VLM 描述 + 相似图片（任何异常降级为纯文字）
+        if image_path:
+            try:
+                yield status("② 视觉模型正在识别图片 …", citations)
+                desc = vlm_describe_image(image_path)
+                yield status("正在检索相似图片 …", citations)
+                image_evidence, image_cites, display_images = gather_image_evidence(
+                    desc, request.text, domain
+                )
+                evidence_parts.append(image_evidence)
+                citations.extend(image_cites)
+            except Exception as exc:  # noqa: BLE001 - VLM 故障不阻断文字问答
+                evidence_parts.append(
+                    f"【图片识别失败】视觉模型暂时不可用（{type(exc).__name__}: {exc}），"
+                    "请仅凭文字资料分析，或稍后重试图片诊断。"
+                )
+
+        evidence = "\n\n".join(p for p in evidence_parts if p)
+
+        # 3) 按覆盖情况确定性分流
+        if covered:
+            # 文字提问且书籍命中时，先抽具体品种名再配同领域图鉴，
+            # 避免用整句（尤其疾病/操作类问题）匹配到错位品种图；
+            # 上传图的配图已在第 2 步取得
+            if not image_path:
+                yield status("③ 正在选取相关图鉴图片 …", citations)
+                image_query = pick_image_query(request.text)
+                if image_query:
+                    display_images = search_display_images(image_query, domain)
+            yield status("④ 正在基于知识库资料生成回答 …", citations)
+            answer = direct_answer(request.text, evidence, llm=llm)
+            mode = "direct"
+        elif allow_web:
+            yield status("③ 知识库未覆盖，Agent 正在联网检索 …", citations)
+            if web_agent_factory is not None:
+                agent = web_agent_factory()
+            else:
+                agent = build_web_react_agent(bundle, llm=llm)
+            query = build_user_query(request.text, history_text, evidence)
+            ctx = RequestContextData(
+                session_id=request.session_id,
+                domains=[spec.id for spec in bundle.specs],
+                search_domains=bundle.search_domains,
+            )
+            with bind_context(ctx):
+                answer = agent.run(query)
+            mode = "web_react"
+        else:
+            yield status("③ 知识库未覆盖，基于现有资料谨慎作答 …", citations)
+            answer = direct_answer(
+                request.text, evidence, low_confidence=True, llm=llm
+            )
+            mode = "cautious"
+
+        steps: List[Dict[str, Any]] = [{
+            "type": "deterministic_rag",
+            "mode": mode,
+            "covered": covered,
+            "image": bool(image_path),
+        }]
+        if mode == "web_react":
+            steps.extend(list(getattr(agent, "trace", [])))
+
+        result = AgentResult(
+            answer=answer,
+            domains=[spec.id for spec in bundle.specs],
+            route=decision,
+            citations=citations,
+            steps=steps,
+            display_images=display_images,
+        )
+        yield {"kind": "result", "result": result}
+
+    def run(self, **kwargs) -> AgentResult:
+        """同步执行并只返回最终 :class:`AgentResult`（CLI/测试用，丢弃状态事件）。"""
+        result: Optional[AgentResult] = None
+        for event in self.run_events(**kwargs):
+            if event.get("kind") == "result":
+                result = event["result"]
+        assert result is not None, "DeterministicRAGStrategy 未产出结果"
+        return result

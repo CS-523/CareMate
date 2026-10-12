@@ -25,6 +25,7 @@ from src.orchestrator.prompts import (  # noqa: E402
     compose_system_prompt,
 )
 from src.orchestrator.registry import build_domain_bundle  # noqa: E402
+from src.orchestrator.rag_answer import WEB_FALLBACK_PREAMBLE  # noqa: E402
 
 import gradio_app  # noqa: E402
 
@@ -50,7 +51,7 @@ def _cli_fish_prompt() -> str:
 def _gradio_web_prompt(domain_label: str) -> str:
     bundle = gradio_app._build_entry_bundle(domain_label, True)
     return (
-        gradio_app._WEB_FALLBACK_PREAMBLE
+        WEB_FALLBACK_PREAMBLE
         + "\n\n"
         + compose_system_prompt(bundle)
     ), bundle
@@ -69,10 +70,15 @@ class TestSingleSource(unittest.TestCase):
         self.assertIn(agent_policy.EVIDENCE_INTEGRITY_RULES, BASE_SYSTEM_PROMPT)
 
     def test_gradio_uses_policy_function_in_source(self):
-        # 防止有人以后又在 gradio 里手写诚信规则
-        src = (Path(_REPO / "script" / "gradio_app.py")).read_text(encoding="utf-8")
-        self.assertIn("evidence_integrity_rules", src)
-        self.assertNotIn("严禁虚构任何书名", src)  # 旧手抄文案必须消失
+        # 阶段二后网页不再内联诚信规则：改由编排层 rag_answer 统一调用；
+        # 防止有人以后又在 gradio 或 rag_answer 里手写诚信规则
+        gradio_src = (Path(_REPO / "script" / "gradio_app.py")).read_text(encoding="utf-8")
+        rag_answer_src = (
+            Path(_REPO / "src" / "orchestrator" / "rag_answer.py")
+        ).read_text(encoding="utf-8")
+        self.assertIn("evidence_integrity_rules", rag_answer_src)
+        for src in (gradio_src, rag_answer_src):
+            self.assertNotIn("严禁虚构任何书名", src)  # 旧手抄文案必须消失
 
 
 class TestSameRulesBothEntries(unittest.TestCase):
@@ -93,10 +99,12 @@ class TestSameRulesBothEntries(unittest.TestCase):
         rules = agent_policy.evidence_integrity_rules(web_available=False)
         for marker in ("虚构", "另一物种", "开启联网"):
             self.assertIn(marker, rules)
-        # _direct_answer 必须在低置信时接入该函数
+        # direct_answer（阶段二迁至编排层）必须在低置信时接入该函数
         import inspect
 
-        body = inspect.getsource(gradio_app._direct_answer)
+        from src.orchestrator.rag_answer import direct_answer
+
+        body = inspect.getsource(direct_answer)
         self.assertIn("evidence_integrity_rules(web_available=web_available)", body)
 
     def test_base_old_requirements_preserved(self):

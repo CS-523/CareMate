@@ -1,0 +1,101 @@
+# -*- coding: utf-8 -*-
+"""确定性 RAG 的"作答"环节与联网 Agent 构造（DeterministicRAGStrategy 共用）。
+
+- ``direct_answer``：不走 ReAct，直接让 LLM 基于已检索证据生成回答；
+- ``build_web_react_agent``：知识库未覆盖时，按领域 bundle 构造联网 ReActAgent。
+
+逻辑与迁移前的 ``script/gradio_app.py`` 逐字一致（诚信规则此前已收口到
+``src.agent_policy``），此处仅做模块归属调整。
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Optional
+
+from ..agent_policy import evidence_integrity_rules
+from ..react_agent import ChatLLM, LLMFn, ReActAgent, Tool
+from .prompts import compose_system_prompt
+from .registry import DomainBundle
+
+# 联网兜底专用前言：本地已确定性检索且未命中，引导走联网、勿重复本地检索
+WEB_FALLBACK_PREAMBLE = (
+    "【本轮情况】系统已先用本地书籍知识库做过确定性检索，确认未高置信命中；"
+    "随问题附上的只是弱相关片段，不要据此直接下结论，也不要再调用 "
+    "search_text / search_image 重复本地检索。\n"
+    "请优先使用 web_search / web_deep_search 联网查询权威资料，"
+    "需要时用 read_webpage 深读原文，给出可执行步骤。"
+)
+
+# 搜索/检索类工具合计调用上限，避免小模型反复换词空转
+_SEARCH_LIMITS = {r"^(search_text|search_image|web_search|web_deep_search)$": 3}
+
+
+def direct_answer(
+    question: str,
+    evidence: str,
+    low_confidence: bool = False,
+    web_available: bool = False,
+    llm: Optional[LLMFn] = None,
+) -> str:
+    """不走 ReAct 循环：直接让 LLM 基于已检索证据生成回答。
+
+    low_confidence=True 表示知识库未高置信覆盖，要求模型谨慎处理、
+    不得套用不相关资料；诚信约束统一取自 src.agent_policy（与 CLI/引擎同源）。
+    web_available 控制"查不到"话术（是否已提供联网途径）；空回答自动重试一次。
+    """
+    llm = llm or ChatLLM(max_tokens=1024, timeout=120)
+    system_parts = [
+        "你是养鱼养花智能养护助手。以下是系统从本地书籍知识库检索到的资料。"
+    ]
+    if low_confidence:
+        system_parts.append(
+            "注意：这些资料相关度较低，可能并未真正覆盖用户问题"
+            "（例如物种/疾病不同），只有资料确实对症时才可以引用。\n"
+            + evidence_integrity_rules(web_available=web_available)
+        )
+    system_parts.append(
+        "请基于资料回答用户问题：给出可执行步骤，关键论断用括号标注书名来源；"
+        "资料中没有的内容不要编造。直接输出回答正文。"
+    )
+    system = "\n".join(system_parts)
+    user = f"参考资料：\n{evidence}\n\n用户问题：{question}"
+    for _ in range(2):
+        raw = llm([
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ]).strip()
+        # 兼容模型偶尔自己加的 Final Answer 前缀
+        m = re.search(r"Final Answer\s*:\s*", raw)
+        ans = raw[m.end():].strip() if m else raw
+        if ans:
+            return ans
+    return "抱歉，暂时无法生成有效回答，请稍后重试或换个问法。"
+
+
+def build_web_react_agent(
+    bundle: DomainBundle,
+    *,
+    llm: Optional[LLMFn] = None,
+) -> ReActAgent:
+    """按领域 bundle 构造联网兜底 ReActAgent。
+
+    工具/领域 prompt/安全规则全部来自注册中心 bundle（阶段一口径），
+    system 前置联网兜底前言。纯函数，不做缓存；调用方可自行缓存复用。
+    """
+    tools = [
+        Tool(name=spec.name, description=spec.description, func=spec.func)
+        for spec in bundle.tools
+    ]
+    system_prompt = (
+        WEB_FALLBACK_PREAMBLE + "\n\n" + compose_system_prompt(bundle)
+    )
+    llm = llm or ChatLLM(max_tokens=1024, timeout=120)
+    return ReActAgent(
+        llm,
+        tools=tools,
+        max_iterations=6,
+        verbose=True,
+        system_prompt=system_prompt,
+        tool_call_limits=dict(_SEARCH_LIMITS),
+    )
