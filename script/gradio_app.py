@@ -142,6 +142,68 @@ def _vlm_describe_image(image_path: str) -> str:
 
 
 # --------------------------------------------------------------------------- #
+# 对话区内嵌书籍图鉴图片
+# --------------------------------------------------------------------------- #
+
+IMAGE_DISPLAY_K = 3          # 每条回答最多内嵌几张图鉴
+IMAGE_DISPLAY_MIN_SCORE = 0.35  # Chinese-CLIP 余弦分下限，低于视为噪声不展示
+PROCESSED_ROOT = REPO_ROOT / "data" / "processed"  # 书籍图片根目录，供 launch 授权访问
+
+
+def _collect_display_images(hits: List[Any]) -> List[Dict[str, Any]]:
+    """从图片检索命中中筛出可在对话区渲染的图鉴：分数达标、文件存在、按路径去重。"""
+    display: List[Dict[str, Any]] = []
+    seen = set()
+    for hit in hits:
+        if hit.score < IMAGE_DISPLAY_MIN_SCORE:
+            continue
+        path = hit.image_path
+        if not path or path in seen or not Path(path).exists():
+            continue
+        seen.add(path)
+        caption = (hit.metadata.get("caption") or "").strip()
+        if len(caption) > 40:
+            caption = caption[:40] + "…"
+        display.append({
+            "path": path,
+            "caption": caption or "相关图鉴",
+            "cite": hit.citation(),
+            "score": hit.score,
+        })
+        if len(display) >= IMAGE_DISPLAY_K:
+            break
+    return display
+
+
+def _search_display_images(query: str, domain: Optional[str]) -> List[Dict[str, Any]]:
+    """以文搜图并过滤出可展示图鉴；图片库不可用时静默返回空列表。"""
+    try:
+        hits = RAGRetriever.shared().search_images_by_text(
+            query, k=IMAGE_DISPLAY_K, domain=domain
+        )
+    except Exception:  # noqa: BLE001 - 配图是锦上添花，任何异常都不阻断问答
+        return []
+    return _collect_display_images(hits)
+
+
+def _assistant_messages(answer: str, images: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """文字答案 + 图鉴图片组装成多条 assistant 消息。
+
+    Gradio 5.50 的 messages 格式中一条消息只支持单个 str 或单个 FileMessage，
+    因此图片每条单独成消息，图注/书名/相似度放进 alt_text。
+    """
+    messages: List[Dict[str, Any]] = [{"role": "assistant", "content": answer}]
+    for i, im in enumerate(images, 1):
+        alt = (f"相关图鉴 {i}｜{im['caption']}｜{im['cite']}"
+               f"（图文相似度 {im['score']:.2f}）")
+        messages.append({
+            "role": "assistant",
+            "content": {"path": im["path"], "alt_text": alt},
+        })
+    return messages
+
+
+# --------------------------------------------------------------------------- #
 # 证据组装：系统自动"先查知识库"，并按相关度自动判断覆盖情况（不依赖模型自觉）
 # --------------------------------------------------------------------------- #
 
@@ -189,19 +251,21 @@ def _gather_image_evidence(
     image_desc: str,
     user_question: str,
     domain: Optional[str],
-) -> Tuple[str, List[str]]:
-    """返回（图片证据文本，来源引用）。
+) -> Tuple[str, List[str], List[Dict[str, Any]]]:
+    """返回（图片证据文本，来源引用，可在对话区展示的相似图鉴）。
 
     文本知识库检索由 _gather_text_evidence 统一完成，此处只负责
     VLM 图片描述 + 相似图片检索，避免重复检索。
     """
     citations: List[str] = []
+    display_images: List[Dict[str, Any]] = []
     blocks = [f"【图片识别结果】{image_desc}"]
     retriever = RAGRetriever.shared()
     try:
         image_hits = retriever.search_images_by_text(
-            f"{image_desc} {user_question}".strip(), k=3, domain=domain
+            f"{image_desc} {user_question}".strip(), k=IMAGE_DISPLAY_K, domain=domain
         )
+        display_images = _collect_display_images(image_hits)
         if image_hits:
             blocks.append(f"\n【相似病例/图鉴图片（{len(image_hits)} 张）】")
             for hit in image_hits:
@@ -213,7 +277,7 @@ def _gather_image_evidence(
                               + (f"\n  关联正文：{context}" if context else ""))
     except VectorStoreUnavailable as exc:
         blocks.append(f"\n（图片库暂未就绪：{exc}，请主要依据图片识别结果分析）")
-    return "\n".join(blocks), citations
+    return "\n".join(blocks), citations, display_images
 
 
 # --------------------------------------------------------------------------- #
@@ -222,17 +286,14 @@ def _gather_image_evidence(
 
 
 def _history_text(history: List[Dict[str, Any]]) -> str:
-    """把界面历史转成纯文本对话上下文（图片只取文字部分）。"""
+    """把界面历史转成纯文本对话上下文（图片消息只保留占位，不读图）。"""
     lines: List[str] = []
-    for msg in history[:-1]:  # 最后一条是刚加入的当前问题
+    for msg in history[:-1]:  # 最后一条是刚加入的当前问题（文字）
         role = msg.get("role")
         content = msg.get("content")
-        if isinstance(content, list):
-            parts = [p.get("text", "") for p in content if p.get("type") == "text"]
-            text = " ".join(p for p in parts if p)
-            has_image = any(p.get("type") == "image_path" for p in content)
-            if has_image:
-                text = f"[用户上传了图片] {text}"
+        if isinstance(content, dict) and "path" in content:
+            # 用户上传的图 / 助手附的书籍图鉴：仅用户图保留占位
+            text = "[用户上传了图片]" if role == "user" else ""
         else:
             text = str(content or "")
         if not text.strip():
@@ -297,6 +358,37 @@ def _direct_answer(question: str, evidence: str, low_confidence: bool = False) -
     return "抱歉，暂时无法生成有效回答，请稍后重试或换个问法。"
 
 
+def _pick_image_query(question: str) -> Optional[str]:
+    """提取一个最值得配书籍图鉴的具体观赏鱼/植物品种名。
+
+    疾病治疗、水质/饲养操作、泛称（鱼/花/水草/乌龟）等没有具体品种时返回 None，
+    避免用整句去 CLIP 匹配到错位的品种图（如问白点病却配出"红白鹦鹉"）。
+    任何异常都安全降级为不配图。
+    """
+    try:
+        llm = ChatLLM(max_tokens=40, timeout=40)
+        system = (
+            "你只做一件事：判断用户问题是否围绕某个【具体的观赏鱼或花草植物品种】，"
+            "且配一张该品种的图鉴图片会有帮助。\n"
+            "- 若是，只输出该品种最通用的中文名称，不要加任何解释、标点或“图”字，"
+            "例如：七彩神仙鱼、红绿灯鱼、地图鱼、绿萝、虎尾兰。\n"
+            "- 若问题是疾病治疗、水质、饲养操作、泛称（如鱼/花/水草/乌龟），"
+            "或看不出具体品种，只输出一个字：无"
+        )
+        raw = llm([
+            {"role": "system", "content": system},
+            {"role": "user", "content": question},
+        ]).strip()
+    except Exception:  # noqa: BLE001 - 配图是附加能力，失败不影响问答
+        return None
+    first = raw.splitlines()[0].strip().strip("：: 　\"'“”‘’")
+    first = re.sub(r"[，。！？、,.!?；;（）()\s]+", "", first)
+    first = re.sub(r"(图鉴|图片?$|的图)", "", first)
+    if not first or first in {"无", "没有", "无品种", "NONE", "None"} or len(first) > 20:
+        return None
+    return first
+
+
 # --------------------------------------------------------------------------- #
 # Gradio 事件
 # --------------------------------------------------------------------------- #
@@ -320,19 +412,22 @@ def respond(
 
     domain = _DOMAIN_MAP.get(domain_label)
 
-    # 1) 界面先展示用户消息（图片用 image_path 部件，可直接在对话区显示）
-    user_content: Any = message
+    # 1) 界面先展示用户消息（messages 格式一条消息只支持单个文本或单个文件，
+    #    上传图片时拆成"图片 + 文字"两条用户消息，文字放最后以便历史拼接）
     if image:
-        user_content = [
-            {"type": "image_path", "path": image},
-            {"type": "text", "text": message},
+        user_messages: List[Dict[str, Any]] = [
+            {"role": "user", "content": {"path": image, "alt_text": "用户上传图片"}},
+            {"role": "user", "content": message},
         ]
-    history = history + [{"role": "user", "content": user_content}]
+    else:
+        user_messages = [{"role": "user", "content": message}]
+    history = history + user_messages
     yield history, "正在分析，请稍候 …", ""
 
     # 2) 系统自动先查文本知识库（确定性步骤，不依赖模型是否想查）
     evidence_parts: List[str] = []
     citations: List[str] = []
+    display_images: List[Dict[str, Any]] = []
     yield history, "① 正在检索本地知识库 …", ""
     text_evidence, text_cites, covered = _gather_text_evidence(message, domain)
     evidence_parts.append(text_evidence)
@@ -344,7 +439,9 @@ def respond(
             yield history, "② 视觉模型正在识别图片 …", _format_citations(citations)
             desc = _vlm_describe_image(image)
             yield history, "正在检索相似图片 …", _format_citations(citations)
-            image_evidence, image_cites = _gather_image_evidence(desc, message, domain)
+            image_evidence, image_cites, display_images = _gather_image_evidence(
+                desc, message, domain
+            )
             evidence_parts.append(image_evidence)
             citations.extend(image_cites)
         except Exception as exc:  # noqa: BLE001 - VLM 故障不阻断文字问答
@@ -356,7 +453,14 @@ def respond(
     # 4) 按知识库覆盖情况确定性路由（不依赖模型自觉）
     evidence = "\n\n".join(p for p in evidence_parts if p)
     if covered:
-        yield history, "③ 正在基于知识库资料生成回答 …", _format_citations(citations)
+        # 文字提问且书籍命中时，先让模型抽出具体品种名再配同领域图鉴，
+        # 避免用整句（尤其疾病/操作类问题）匹配到错位品种图；上传图的配图已在第 3 步取得
+        if not image:
+            yield history, "③ 正在选取相关图鉴图片 …", _format_citations(citations)
+            image_query = _pick_image_query(message)
+            if image_query:
+                display_images = _search_display_images(image_query, domain)
+        yield history, "④ 正在基于知识库资料生成回答 …", _format_citations(citations)
         answer = _direct_answer(message, evidence)
     elif allow_web:
         yield history, "③ 知识库未覆盖，Agent 正在联网检索 …", _format_citations(citations)
@@ -366,8 +470,9 @@ def respond(
         yield history, "③ 知识库未覆盖，基于现有资料谨慎作答 …", _format_citations(citations)
         answer = _direct_answer(message, evidence, low_confidence=True)
 
-    history = history + [{"role": "assistant", "content": answer}]
-    yield history, "完成。", _format_citations(citations)
+    history = history + _assistant_messages(answer, display_images)
+    tail = f"（另附 {len(display_images)} 张书籍图鉴）" if display_images else ""
+    yield history, f"完成。{tail}", _format_citations(citations)
 
 
 def _format_citations(citations: List[str]) -> str:
@@ -395,7 +500,8 @@ def build_ui() -> gr.Blocks:
         gr.Markdown(
             "# 🐟🌸 多模态 RAG + Agent 智能养护助手\n"
             "支持**文字提问**和**上传病鱼/病花图片诊断**，可多轮追问。"
-            "答案基于 7 本养鱼养花书籍知识库，标注书名·章节·页码来源。"
+            "答案基于 7 本养鱼养花书籍知识库，标注书名·章节·页码来源；"
+            "书籍能回答的问题会在答案下**附上相关图鉴图片**。"
         )
         with gr.Row():
             with gr.Column(scale=3):
@@ -467,7 +573,8 @@ def main() -> None:
     demo = build_ui()
     demo.queue(default_concurrency_limit=2)
     demo.launch(server_name=args.host, server_port=args.port,
-                share=args.share, show_api=False)
+                share=args.share, show_api=False,
+                allowed_paths=[str(PROCESSED_ROOT)])
 
 
 if __name__ == "__main__":
