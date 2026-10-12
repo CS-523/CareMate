@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from .schema import GENERAL_DOMAIN, MAX_DOMAINS
 
@@ -214,6 +214,7 @@ def build_domain_bundle(
     *,
     base_prompt: str = "",
     max_tools: int = 12,
+    tool_allowlist: Optional[Iterable[str]] = None,
 ) -> DomainBundle:
     """按路由决策激活的领域组装 prompt / 工具 / 检索 tag / 安全规则。
 
@@ -222,6 +223,8 @@ def build_domain_bundle(
     - prompt = 通用底座 + 各领域片段（按激活顺序）；
     - 工具 = domains 为 None 的全局工具 ∪ 声明归属任一激活领域的工具
       ∪ 各领域显式 tool_names，按分类排序去重，超过 ``max_tools`` 截断；
+    - ``tool_allowlist`` 非空时，再只保留名字在白名单内的工具
+      （供不同入口做最小授权，如 Gradio 不下发天气/视频工具）；
     - search_domains / safety_rules 取并集。
     """
     # 主域 + 辅域最多 MAX_DOMAINS 个（不计 general 兜底域）
@@ -267,6 +270,7 @@ def build_domain_bundle(
     # ---- tools ----
     active_ids = {spec.id for spec in specs}
     extra_names = {name for spec in specs for name in (spec.tool_names or [])}
+    allow_names = set(tool_allowlist) if tool_allowlist else None
 
     eligible: List[ToolSpec] = []
     seen_names: set = set()
@@ -276,6 +280,8 @@ def build_domain_bundle(
             or bool(set(tspec.domains) & active_ids)
             or tspec.name in extra_names
         )
+        if allow_names is not None and tspec.name not in allow_names:
+            visible = False
         if visible and tspec.name not in seen_names:
             seen_names.add(tspec.name)
             eligible.append(tspec)

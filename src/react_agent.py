@@ -28,6 +28,8 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Union
 from urllib.parse import urlparse
 
+from .agent_policy import EVIDENCE_INTEGRITY_RULES as _EVIDENCE_INTEGRITY_RULES
+
 logger = logging.getLogger(__name__)
 
 # LLM 协议：输入 OpenAI 风格消息列表，返回文本
@@ -52,18 +54,8 @@ _DEFAULT_CANDIDATES = (
     ("Qwen3-VL-2B-Instruct", "http://localhost:8000/v1"),
 )
 
-# 收尾/兜底时必须遵守的证据诚信约束（防止小模型编造书名、跨物种套用治疗参数）
-_EVIDENCE_INTEGRITY_RULES = (
-    "必须遵守：\n"
-    "- 严格区分本地知识库与联网各自查到了什么，不要把弱相关片段说成权威依据；\n"
-    "- 只能引用 Observation 中真实出现过的来源（书名/网页链接），"
-    "严禁虚构任何书名、文献或链接；\n"
-    "- 严禁把一个物种的治疗参数套用到另一物种（例如把鱼类白点病的"
-    "升温 30~32℃ 用于乌龟），疾病不同也不得混用疗法；\n"
-    "- 若本地知识库与联网都未查到对症资料，直接如实说明"
-    "「本地知识库和联网搜索均未找到可靠资料」，只给谨慎的一般性建议"
-    "（如隔离、观察、改善环境）并建议咨询专业兽医，不要编造具体治疗步骤。"
-)
+# 收尾/兜底时必须遵守的证据诚信约束：统一引用 src.agent_policy 的单一来源
+# （防小模型编造书名、跨物种套用治疗参数），见文件顶部导入。
 
 # 防御性剥离 <think>...</think> 思考链（Instruct 正常不会输出）
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)

@@ -6,13 +6,14 @@ from __future__ import annotations
 from typing import List, Optional
 
 from .registry import DomainBundle
+from ..agent_policy import EVIDENCE_INTEGRITY_RULES
 from .schema import GENERAL_DOMAIN, RISK_HIGH, RouteDecision
 
 # --------------------------------------------------------------------------- #
 # Agent 通用底座（方案 5.3 / 5.4：引用、来源可信度、矛盾并列、安全边界）
 # --------------------------------------------------------------------------- #
 
-BASE_SYSTEM_PROMPT = """你是“智能养护助手”，为用户解决观赏鱼饲养与花草养护问题。\
+_BASE_INSTRUCTIONS = """你是“智能养护助手”，为用户解决观赏鱼饲养与花草养护问题。\
 你通过反复推理（Reasoning）与工具调用（Acting）获取资料后作答，必须严格遵守：
 
 1. 优先使用本地知识库工具 search_text / search_image 检索书籍资料；\
@@ -28,6 +29,14 @@ BASE_SYSTEM_PROMPT = """你是“智能养护助手”，为用户解决观赏�
 5. 涉及用药、施药、剂量、翻缸、浓肥等高风险操作，必须附风险提示，\
 建议先少量/隔离试验；本助手不替代专业水族兽医或园艺师的线下诊断。
 6. 输出使用与用户一致的语言，条理清晰、可执行；信息足够后立即结束，不做多余工具调用。"""
+
+
+# 通用底座 = 6 条基本要求 + 跨入口统一的证据诚信规则（单一来源，见 src.agent_policy）
+BASE_SYSTEM_PROMPT = (
+    _BASE_INSTRUCTIONS
+    + "\n\n【证据诚信（最高优先级，任何时候不得违反）】\n"
+    + EVIDENCE_INTEGRITY_RULES
+)
 
 
 # --------------------------------------------------------------------------- #
