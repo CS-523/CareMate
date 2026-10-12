@@ -7,8 +7,10 @@
 - 图片上传：先由 VLM（Qwen3-VL，swift deploy 端点）描述图片，
   再用描述到向量库检索文本与相似图片（方案 4.2 的跨模态路线），
   证据连同问题交给 Agent 诊断
-- Agent 工具：本地知识库检索（rag_search_text / rag_search_image）+ 计算器；
-  勾选"允许联网搜索"后追加 web_search / web_deep_search / 百科等在线工具
+- Agent 工具：经编排层注册中心按"领域 + 入口白名单"统一下发
+  （本地知识库 search_text / search_image + 计算器）；
+  勾选"允许联网搜索"后追加 web_search / web_deep_search / read_webpage / 百科，
+  诚信与安全规则与 CLI 共用 src.agent_policy / domains 同一来源
 - 答案带来源引用（书名·章节·页码），侧边栏展示本次直接检索到的资料
 
 启动
@@ -36,18 +38,79 @@ if str(REPO_ROOT) not in sys.path:
 import gradio as gr  # noqa: E402
 
 from src.log_setup import configure_logging  # noqa: E402
-from src.react_agent import ChatLLM, ReActAgent  # noqa: E402
+from src.react_agent import ChatLLM, ReActAgent, Tool  # noqa: E402
 from src.rag_retriever import (  # noqa: E402
     RAGRetriever,
     VectorStoreUnavailable,
     TEXT_STRONG_SCORE,
 )
+from src.agent_policy import evidence_integrity_rules  # noqa: E402
+from src.orchestrator.builtin_tools import register_builtin_tools  # noqa: E402
+from src.orchestrator.domains import register_all_domains  # noqa: E402
+from src.orchestrator.prompts import (  # noqa: E402
+    BASE_SYSTEM_PROMPT,
+    compose_system_prompt,
+)
+from src.orchestrator.registry import (  # noqa: E402
+    CATEGORY_CALCULATE,
+    add_tool,
+    build_domain_bundle,
+)
+from src.orchestrator.schema import RequestContextData, bind_context  # noqa: E402
 
 # --------------------------------------------------------------------------- #
-# Agent 构建（工具集按"是否联网"区分，缓存复用）
+# Agent 构建：工具/领域 prompt/安全规则统一走编排层注册中心（按域 + 入口白名单）
 # --------------------------------------------------------------------------- #
 
-_AGENT_CACHE: Dict[bool, ReActAgent] = {}
+# Gradio 入口的最小工具授权：其余注册工具（get_weather / plant_care_guide /
+# search_video 等）一律不下发给网页
+_GRADIO_BASE_TOOLS = {"search_text", "search_image", "calculator"}
+_GRADIO_WEB_TOOLS = {
+    "web_search", "web_deep_search", "read_webpage", "lookup_baike",
+}
+
+_AGENT_CACHE: Dict[Tuple[str, bool], ReActAgent] = {}
+_REGISTRY_READY = False
+
+# 联网兜底专用前言：本地已确定性检索且未命中，引导走联网、勿重复本地检索
+_WEB_FALLBACK_PREAMBLE = (
+    "【本轮情况】系统已先用本地书籍知识库做过确定性检索，确认未高置信命中；"
+    "随问题附上的只是弱相关片段，不要据此直接下结论，也不要再调用 "
+    "search_text / search_image 重复本地检索。\n"
+    "请优先使用 web_search / web_deep_search 联网查询权威资料，"
+    "需要时用 read_webpage 深读原文，给出可执行步骤。"
+)
+
+
+def _ensure_registry() -> None:
+    """幂等初始化编排层注册中心（领域 + 内置工具），并登记网页专用计算器。"""
+    global _REGISTRY_READY
+    if _REGISTRY_READY:
+        return
+    register_all_domains()
+    register_builtin_tools()
+    # 计算器只在网页进程注册；CLI CareAgent 不 import 本文件，天然拿不到它
+    add_tool(_calculator, name="calculator", category=CATEGORY_CALCULATE)
+    _REGISTRY_READY = True
+
+
+def _domain_ids(domain_label: str) -> List[str]:
+    """界面领域选项 → 注册中心领域 id；"自动"给空列表（general 兜底，不过滤）。"""
+    domain_id = _DOMAIN_MAP.get(domain_label)
+    return [domain_id] if domain_id else []
+
+
+def _build_entry_bundle(domain_label: str, allow_web: bool):
+    """按"领域 + Gradio 入口白名单"从注册中心组装 prompt/工具/安全规则。"""
+    _ensure_registry()
+    allowlist = set(_GRADIO_BASE_TOOLS)
+    if allow_web:
+        allowlist |= _GRADIO_WEB_TOOLS
+    return build_domain_bundle(
+        _domain_ids(domain_label),
+        base_prompt=BASE_SYSTEM_PROMPT,
+        tool_allowlist=allowlist,
+    )
 
 
 def _calculator(expression: str) -> str:
@@ -59,39 +122,23 @@ def _calculator(expression: str) -> str:
     return str(eval(expression, {"__builtins__": {}}, {}))  # noqa: S307
 
 
-def get_agent(allow_web: bool) -> ReActAgent:
-    if allow_web not in _AGENT_CACHE:
-        # 延迟导入：RAG 工具始终可用（库未建好时工具内部会友好提示）
-        from src.rag_retriever import RAG_TOOLS
-        from src.agent_tools import (
-            web_search,
-            web_deep_search,
-            read_webpage,
-            lookup_baike,
-        )
-
-        tools = list(RAG_TOOLS) + [_calculator]
-        system_prompt = None
-        limits = None
+def get_agent(domain_label: str = "自动", allow_web: bool = True) -> ReActAgent:
+    """联网兜底 Agent：工具/领域 prompt/安全规则全部来自注册中心 bundle。"""
+    key = (domain_label, allow_web)
+    if key not in _AGENT_CACHE:
+        bundle = _build_entry_bundle(domain_label, allow_web)
+        # 用注册中心的名称/描述构造 Tool，避免引擎从函数 __name__ 重新推断
+        tools = [
+            Tool(name=spec.name, description=spec.description, func=spec.func)
+            for spec in bundle.tools
+        ]
+        system_prompt = compose_system_prompt(bundle)
         if allow_web:
-            tools += [web_search, web_deep_search, read_webpage, lookup_baike]
-            system_prompt = (
-                "你是养鱼养花智能养护助手，回答要有依据。\n"
-                "系统已先检索过本地书籍知识库并确认【未高置信命中】，检索片段已"
-                "随问题附上（只是弱相关，不要据此直接下结论），也不要再调用"
-                "rag_search_text / rag_search_image 重复检索。\n"
-                "请用 web_search / web_deep_search 联网查询权威资料，给出可执行步骤；"
-                "只引用真实出现在检索结果中的书名或网页链接。\n"
-                "诚信要求：不得虚构任何书名/文献/链接；不得把一个物种的治疗参数"
-                "套用到另一物种（如把鱼类升温疗法用于乌龟）；若联网也未查到对症"
-                "资料，必须如实说明「本地知识库和联网均未找到可靠资料」，只给"
-                "谨慎的一般性建议（隔离、观察、改善环境）并建议咨询专业兽医，"
-                "不要编造具体治疗步骤。"
-            )
-            # 搜索类工具（含知识库检索）合计最多 3 次，避免反复换词空转
-            limits = {r"^(rag_search_text|rag_search_image|web_search|web_deep_search)$": 3}
+            system_prompt = _WEB_FALLBACK_PREAMBLE + "\n\n" + system_prompt
+        # 搜索/检索类工具合计最多 3 次，避免反复换词空转
+        limits = {r"^(search_text|search_image|web_search|web_deep_search)$": 3}
         llm = ChatLLM(max_tokens=1024, timeout=120)
-        _AGENT_CACHE[allow_web] = ReActAgent(
+        _AGENT_CACHE[key] = ReActAgent(
             llm,
             tools=tools,
             max_iterations=6,
@@ -99,7 +146,7 @@ def get_agent(allow_web: bool) -> ReActAgent:
             system_prompt=system_prompt,
             tool_call_limits=limits,
         )
-    return _AGENT_CACHE[allow_web]
+    return _AGENT_CACHE[key]
 
 
 # --------------------------------------------------------------------------- #
@@ -321,29 +368,33 @@ def _build_query(
     return "\n".join(pieces)
 
 
-def _direct_answer(question: str, evidence: str, low_confidence: bool = False) -> str:
+def _direct_answer(
+    question: str,
+    evidence: str,
+    low_confidence: bool = False,
+    web_available: bool = False,
+) -> str:
     """不走 ReAct 循环：直接让 LLM 基于已检索证据生成回答。
 
     low_confidence=True 表示知识库未高置信覆盖，要求模型谨慎处理、
-    不得套用不相关资料；空回答自动重试一次。
+    不得套用不相关资料；诚信约束统一取自 src.agent_policy（与 CLI/引擎同源）。
+    web_available 控制"查不到"话术（是否已提供联网途径）；空回答自动重试一次。
     """
     llm = ChatLLM(max_tokens=1024, timeout=120)
-    caution = (
-        "注意：这些资料相关度较低，可能并未真正覆盖用户问题"
-        "（例如物种/疾病不同）。请严格遵守：只有资料确实对症时才引用；"
-        "不得虚构任何书名或文献；不得把一个物种的治疗参数套用到另一物种"
-        "（例如把鱼类白点病的升温疗法用于乌龟）。若资料不对症，请直接说明"
-        "「本地知识库未找到对症资料」，只给谨慎的一般性建议并建议开启联网"
-        "搜索或咨询专业人士，不要编造具体治疗步骤。"
-        if low_confidence
-        else ""
-    )
-    system = (
+    system_parts = [
         "你是养鱼养花智能养护助手。以下是系统从本地书籍知识库检索到的资料。"
-        f"{caution}"
+    ]
+    if low_confidence:
+        system_parts.append(
+            "注意：这些资料相关度较低，可能并未真正覆盖用户问题"
+            "（例如物种/疾病不同），只有资料确实对症时才可以引用。\n"
+            + evidence_integrity_rules(web_available=web_available)
+        )
+    system_parts.append(
         "请基于资料回答用户问题：给出可执行步骤，关键论断用括号标注书名来源；"
         "资料中没有的内容不要编造。直接输出回答正文。"
     )
+    system = "\n".join(system_parts)
     user = f"参考资料：\n{evidence}\n\n用户问题：{question}"
     for _ in range(2):
         raw = llm([
@@ -464,8 +515,16 @@ def respond(
         answer = _direct_answer(message, evidence)
     elif allow_web:
         yield history, "③ 知识库未覆盖，Agent 正在联网检索 …", _format_citations(citations)
-        agent = get_agent(True)
-        answer = agent.run(_build_query(message, history, evidence))
+        bundle = _build_entry_bundle(domain_label, True)
+        agent = get_agent(domain_label, True)
+        # 绑定请求上下文：注册中心的 search_text/search_image 据此按所选领域过滤
+        ctx = RequestContextData(
+            session_id="gradio",
+            domains=[spec.id for spec in bundle.specs],
+            search_domains=bundle.search_domains,
+        )
+        with bind_context(ctx):
+            answer = agent.run(_build_query(message, history, evidence))
     else:
         yield history, "③ 知识库未覆盖，基于现有资料谨慎作答 …", _format_citations(citations)
         answer = _direct_answer(message, evidence, low_confidence=True)
