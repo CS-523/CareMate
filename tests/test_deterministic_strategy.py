@@ -23,6 +23,7 @@ from src.orchestrator import strategies as strat_mod  # noqa: E402
 from src.orchestrator import rag_evidence, vision  # noqa: E402
 from src.orchestrator.schema import (  # noqa: E402
     RequestContextData,
+    bind_context,
     AgentRequest,
     RouteDecision,
     get_current_context,
@@ -243,7 +244,14 @@ class _StrategyHarness:
                 history_text="用户：上一轮\n助手：好的",
                 web_agent_factory=factory,
             )
-            events = list(gen)
+            # 阶段三起上下文由 Runtime（调用方）统一绑定，这里模拟之
+            ctx = RequestContextData(
+                session_id="gradio",
+                domains=[self.domain] if self.domain else ["general"],
+                search_domains=[self.domain] if self.domain else [],
+            )
+            with bind_context(ctx):
+                events = list(gen)
         finally:
             for p in self._patches:
                 p.stop()
@@ -371,3 +379,59 @@ class TestImageDegradation(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+def _drain_each_next_in_new_thread(gen):
+    """模拟 Gradio/anyio：生成器每次 next() 都在独立线程（独立 Context）推进。"""
+    import threading
+
+    events = []
+    while True:
+        box = {}
+
+        def _step():
+            try:
+                box["value"] = next(gen)
+            except StopIteration:
+                box["stop"] = True
+            except Exception as exc:  # noqa: BLE001
+                box["error"] = exc
+
+        t = threading.Thread(target=_step)
+        t.start()
+        t.join()
+        if "error" in box:
+            raise box["error"]
+        if "stop" in box:
+            return events
+        events.append(box["value"])
+
+
+class TestCrossContextDispatch(unittest.TestCase):
+    def test_web_branch_context_bound_across_threads(self):
+        # 回归：联网分支必须在单次 next() 内紧贴绑定上下文，不能跨 yield；
+        # 否则 Gradio/anyio 跨线程驱动时 reset token 报 "different Context"
+        h = _StrategyHarness(text_hits=[_text_hit(0.60)], allow_web=True, domain="fish")
+        for patch in h._patches:
+            patch.start()
+        try:
+            gen = DeterministicRAGStrategy().run_events(
+                request=AgentRequest(text="未覆盖问题", session_id="g"),
+                decision=RouteDecision(domains=["fish"]),
+                bundle=_fake_bundle("fish"),
+                llm=lambda m: "x",
+                allow_web=True,
+                domain="fish",
+                history_text="",
+                web_agent_factory=lambda: h.web_agent,
+            )
+            events = _drain_each_next_in_new_thread(gen)
+        finally:
+            for patch in h._patches:
+                patch.stop()
+
+        result = next(e["result"] for e in events if e["kind"] == "result")
+        self.assertEqual(result.steps[0]["mode"], "web_react")
+        self.assertEqual(len(h.web_agent.run_calls), 1)
+        # 即便每次 next 换线程，agent.run 内仍能读到本次绑定的 search_domains
+        self.assertEqual(h.web_agent.bound_search, ["fish"])

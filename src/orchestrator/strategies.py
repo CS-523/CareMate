@@ -257,6 +257,9 @@ class DeterministicRAGStrategy:
             else:
                 agent = build_web_react_agent(bundle, llm=llm)
             query = build_user_query(request.text, history_text, evidence)
+            # 仅在这一同步调用内绑定请求上下文（不可跨 yield，否则 Gradio/anyio
+            # 跨线程驱动生成器时 contextvar token 无法 reset）；注册中心的
+            # search_text/search_image 据此按所选领域过滤
             ctx = RequestContextData(
                 session_id=request.session_id,
                 domains=[spec.id for spec in bundle.specs],

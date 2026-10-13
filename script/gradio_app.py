@@ -1,17 +1,13 @@
 # -*- coding: utf-8 -*-
-"""Gradio 对话界面：多模态 RAG + Agent 智能养护助手。
+"""Gradio 对话界面：多模态 RAG + Agent 智能养护助手（薄入口）。
 
-功能
-----
-- 多轮文字问答（界面保留完整对话历史，随提问带给 Agent）
-- 图片上传：先由 VLM（Qwen3-VL，swift deploy 端点）描述图片，
-  再用描述到向量库检索文本与相似图片（方案 4.2 的跨模态路线），
-  证据连同问题交给 Agent 诊断
-- Agent 工具：经编排层注册中心按"领域 + 入口白名单"统一下发
-  （本地知识库 search_text / search_image + 计算器）；
-  勾选"允许联网搜索"后追加 web_search / web_deep_search / read_webpage / 百科，
-  诚信与安全规则与 CLI 共用 src.agent_policy / domains 同一来源
-- 答案带来源引用（书名·章节·页码），侧边栏展示本次直接检索到的资料
+阶段三起，注册/工具授权/检索分流/策略调度/上下文绑定全部由编排层统一的
+:class:`~src.orchestrator.AgentRuntime` 收口（与 CLI 共用核心业务编排）。
+本文件只负责：
+
+- 入口适配：界面领域选项 → 领域 id（``_DOMAIN_MAP``）；
+- 交互：把 Runtime 的纯 dict 状态事件转成 Gradio 的流式 yield；
+- 渲染：文字答案 + 书籍图鉴消息组装、来源侧边栏、上传图片消息拆分。
 
 启动
 ----
@@ -25,7 +21,7 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -34,86 +30,38 @@ if str(REPO_ROOT) not in sys.path:
 import gradio as gr  # noqa: E402
 
 from src.log_setup import configure_logging  # noqa: E402
-from src.react_agent import ChatLLM, ReActAgent  # noqa: E402
-from src.orchestrator.rag_answer import build_web_react_agent  # noqa: E402
-from src.orchestrator.strategies import DeterministicRAGStrategy  # noqa: E402
-from src.orchestrator.builtin_tools import register_builtin_tools  # noqa: E402
-from src.orchestrator.domains import register_all_domains  # noqa: E402
-from src.orchestrator.prompts import BASE_SYSTEM_PROMPT  # noqa: E402
-from src.orchestrator.registry import (  # noqa: E402
-    CATEGORY_CALCULATE,
-    add_tool,
-    build_domain_bundle,
-)
-from src.orchestrator.schema import AgentRequest, RouteDecision  # noqa: E402
+from src.react_agent import ChatLLM  # noqa: E402
+from src.orchestrator import AgentRuntime, GRADIO_ENTRY  # noqa: E402
 
 # --------------------------------------------------------------------------- #
-# Agent 构建：工具/领域 prompt/安全规则统一走编排层注册中心（按域 + 入口白名单）
+# 入口适配：领域选项映射 + Gradio 运行时（最小工具授权 + 确定性分流策略）
 # --------------------------------------------------------------------------- #
 
-# Gradio 入口的最小工具授权：其余注册工具（get_weather / plant_care_guide /
-# search_video 等）一律不下发给网页
-_GRADIO_BASE_TOOLS = {"search_text", "search_image", "calculator"}
-_GRADIO_WEB_TOOLS = {
-    "web_search", "web_deep_search", "read_webpage", "lookup_baike",
-}
-
-_AGENT_CACHE: Dict[Tuple[str, bool], ReActAgent] = {}
-_REGISTRY_READY = False
-
-
-def _calculator(expression: str) -> str:
-    """计算数学表达式，如 "(3+4)*2"。仅支持数字与 + - * / ( )。"""
-    import re
-
-    if not re.fullmatch(r"[\d\s+\-*/().eE]+", expression):
-        raise ValueError("表达式包含非法字符")
-    return str(eval(expression, {"__builtins__": {}}, {}))  # noqa: S307
-
-
-def _ensure_registry() -> None:
-    """幂等初始化编排层注册中心（领域 + 内置工具），并登记网页专用计算器。"""
-    global _REGISTRY_READY
-    if _REGISTRY_READY:
-        return
-    register_all_domains()
-    register_builtin_tools()
-    # 计算器只在网页进程注册；CLI CareAgent 不 import 本文件，天然拿不到它
-    add_tool(_calculator, name="calculator", category=CATEGORY_CALCULATE)
-    _REGISTRY_READY = True
+# 界面领域选项 → 注册中心领域 id；"自动"为 None（general 兜底，不过滤）
+_DOMAIN_MAP = {"自动": None, "养鱼": "fish", "养花": "flower"}
 
 
 def _domain_ids(domain_label: str) -> List[str]:
-    """界面领域选项 → 注册中心领域 id；"自动"给空列表（general 兜底，不过滤）。"""
+    """纯 UI 适配：界面选项 → 领域 id 列表（不触碰注册中心）。"""
     domain_id = _DOMAIN_MAP.get(domain_label)
     return [domain_id] if domain_id else []
 
 
-def _build_entry_bundle(domain_label: str, allow_web: bool):
-    """按"领域 + Gradio 入口白名单"从注册中心组装 prompt/工具/安全规则。"""
-    _ensure_registry()
-    allowlist = set(_GRADIO_BASE_TOOLS)
-    if allow_web:
-        allowlist |= _GRADIO_WEB_TOOLS
-    return build_domain_bundle(
-        _domain_ids(domain_label),
-        base_prompt=BASE_SYSTEM_PROMPT,
-        tool_allowlist=allowlist,
+def _build_runtime() -> AgentRuntime:
+    """构造 Gradio 入口运行时：最小工具授权 + 确定性分流（不启用 LLM 路由/记忆）。"""
+    return AgentRuntime(
+        ChatLLM(max_tokens=1024, timeout=120),
+        config=GRADIO_ENTRY,
+        enable_llm_router=False,
+        max_history_messages=0,
     )
 
 
-def get_agent(domain_label: str = "自动", allow_web: bool = True) -> ReActAgent:
-    """联网兜底 Agent（缓存复用）；构造逻辑收口在 rag_answer.build_web_react_agent。"""
-    key = (domain_label, allow_web)
-    if key not in _AGENT_CACHE:
-        bundle = _build_entry_bundle(domain_label, allow_web)
-        _AGENT_CACHE[key] = build_web_react_agent(bundle)
-    return _AGENT_CACHE[key]
+_RUNTIME = _build_runtime()
 
 
 # --------------------------------------------------------------------------- #
-# 对话区内嵌书籍图鉴（检索/筛选逻辑已迁至 src.orchestrator，此处仅保留
-# launch 授权目录与消息渲染两个纯 UI 关注点）
+# 对话区内嵌书籍图鉴：launch 授权目录与消息渲染（纯 UI 关注点）
 # --------------------------------------------------------------------------- #
 
 PROCESSED_ROOT = REPO_ROOT / "data" / "processed"  # 书籍图片根目录，供 launch 授权访问
@@ -137,7 +85,7 @@ def _assistant_messages(answer: str, images: List[Dict[str, Any]]) -> List[Dict[
 
 
 # --------------------------------------------------------------------------- #
-# 多轮历史处理
+# 多轮历史处理（界面历史 → 纯文本上下文；业务记忆归 Runtime/UI 各自所有）
 # --------------------------------------------------------------------------- #
 
 
@@ -160,14 +108,8 @@ def _history_text(history: List[Dict[str, Any]]) -> str:
 
 
 # --------------------------------------------------------------------------- #
-# Gradio 事件
+# Gradio 事件：参数适配 → 调 Runtime → 把事件/结果渲染成界面更新
 # --------------------------------------------------------------------------- #
-
-_DOMAIN_MAP = {"自动": None, "养鱼": "fish", "养花": "flower"}
-
-# 确定性检索分流策略（模块级单例；检索器/联网 Agent 各自另有共享单例与缓存）
-_STRATEGY = DeterministicRAGStrategy()
-_LLM = ChatLLM(max_tokens=1024, timeout=120)
 
 
 def respond(
@@ -198,27 +140,18 @@ def respond(
     history = history + user_messages
     yield history, "正在分析，请稍候 …", ""
 
-    # 2) 组装请求与领域 bundle；具体检索/分流/配图/联网全部走确定性策略
-    request = AgentRequest(text=message, session_id="gradio")
-    bundle = _build_entry_bundle(domain_label, allow_web)
-    # 联网分支才惰性构造（内部按 (领域, 联网) 缓存复用）；未联网时不创建
-    web_agent_factory = (lambda: get_agent(domain_label, True)) if allow_web else None
+    # 2) 业务编排全部交给 Runtime；这里只做参数适配与历史文本化
     history_text = _history_text(history)
-    decision_domains = [domain] if domain else []
-
-    # 3) 逐事件消费策略：状态事件转成界面流式提示，末尾事件携带最终结果
     result = None
-    for event in _STRATEGY.run_events(
-        request=request,
-        decision=RouteDecision(domains=decision_domains),
-        bundle=bundle,
-        llm=_LLM,
+    for event in _RUNTIME.run_deterministic_events(
+        text=message,
+        session_id="gradio",
+        domain=domain,
         allow_web=allow_web,
         image_path=image,
-        domain=domain,
         history_text=history_text,
-        web_agent_factory=web_agent_factory,
     ):
+        # 3) 状态事件 → 界面流式提示；末尾结果事件 → 渲染答案与图鉴
         if event.get("kind") == "status":
             yield history, event["text"], _format_citations(event["citations"])
         elif event.get("kind") == "result":

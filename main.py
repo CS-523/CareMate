@@ -12,22 +12,19 @@
 import argparse
 
 from src.log_setup import configure_logging
-from src.orchestrator import build_care_agent
+from src.orchestrator import AgentRuntime, CLI_ENTRY
+from src.orchestrator.runtime import calculator
 from src.react_agent import ChatLLM, ReActAgent
 from src.agent_tools import ALL_TOOLS
 
 
-def calculator(expression: str) -> str:
-    """计算数学表达式，如 "(3+4)*2"。仅支持数字与 + - * / ( )。"""
-    import re
-
-    if not re.fullmatch(r"[\d\s+\-*/().eE]+", expression):
-        raise ValueError("表达式包含非法字符")
-    return str(eval(expression, {"__builtins__": {}}, {}))  # noqa: S307 - 受限字符集
-
-
 def run_orchestrated(enable_llm_router: bool = True) -> None:
-    agent = build_care_agent(enable_llm_router=enable_llm_router, verbose=True)
+    # 与 Gradio 共用同一个 AgentRuntime，仅入口配置不同（CLI 全量工具授权）
+    agent = AgentRuntime(
+        config=CLI_ENTRY,
+        enable_llm_router=enable_llm_router,
+        verbose=True,
+    )
     session_id = "cli-session"
     print("已进入智能养护助手（多轮对话，自动识别养鱼/养花领域），例如：")
     print("  - 金鱼身上长白点怎么治疗？用甲基蓝剂量多少？")

@@ -33,8 +33,8 @@ import gradio_app  # noqa: E402
 def _cli_fish_prompt() -> str:
     """模拟 CLI（CareAgent）养鱼域最终 system prompt。
 
-    CLI 进程从不 import gradio，计算器不应存在；测试进程内临时摘除 calculator
-    并在组装后恢复，避免与走 _ensure_registry 的网页用例互相串扰。
+    CLI 入口（CLI_ENTRY）不注册计算器；测试进程内临时摘除 calculator
+    并在组装后恢复，避免与 Gradio 入口（GRADIO_ENTRY）用例互相串扰。
     """
     register_all_domains()
     register_builtin_tools()
@@ -49,12 +49,23 @@ def _cli_fish_prompt() -> str:
 
 
 def _gradio_web_prompt(domain_label: str) -> str:
-    bundle = gradio_app._build_entry_bundle(domain_label, True)
+    # 阶段三：bundle 由 Gradio 入口的 AgentRuntime 按入口配置统一组装
+    runtime = gradio_app._RUNTIME
+    bundle = runtime.build_bundle(
+        gradio_app._domain_ids(domain_label), include_web=True
+    )
     return (
         WEB_FALLBACK_PREAMBLE
         + "\n\n"
         + compose_system_prompt(bundle)
     ), bundle
+
+
+def _gradio_bundle(domain_label: str, allow_web: bool):
+    runtime = gradio_app._RUNTIME
+    return runtime.build_bundle(
+        gradio_app._domain_ids(domain_label), include_web=allow_web
+    )
 
 
 class TestSingleSource(unittest.TestCase):
@@ -138,7 +149,7 @@ class TestToolPermissions(unittest.TestCase):
             self.assertTrue(self.FORBIDDEN_WEB.isdisjoint(names))
 
     def test_gradio_no_web_tools(self):
-        bundle = gradio_app._build_entry_bundle("自动", False)
+        bundle = _gradio_bundle("自动", False)
         self.assertEqual(
             {spec.name for spec in bundle.tools},
             {"search_text", "search_image", "calculator"},
@@ -161,9 +172,9 @@ class TestToolPermissions(unittest.TestCase):
 
 class TestDomainMapping(unittest.TestCase):
     def test_search_domains(self):
-        self.assertEqual(gradio_app._build_entry_bundle("养鱼", True).search_domains, ["fish"])
-        self.assertEqual(gradio_app._build_entry_bundle("养花", True).search_domains, ["flower"])
-        self.assertEqual(gradio_app._build_entry_bundle("自动", True).search_domains, [])
+        self.assertEqual(_gradio_bundle("养鱼", True).search_domains, ["fish"])
+        self.assertEqual(_gradio_bundle("养花", True).search_domains, ["flower"])
+        self.assertEqual(_gradio_bundle("自动", True).search_domains, [])
 
     def test_domain_ids_helper(self):
         self.assertEqual(gradio_app._domain_ids("养鱼"), ["fish"])
