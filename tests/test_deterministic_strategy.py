@@ -336,7 +336,7 @@ class TestCautiousBranch(unittest.TestCase):
 
 class TestImageDegradation(unittest.TestCase):
     def test_vlm_failure_does_not_block_text_answer(self):
-        # VLM 抛错：策略捕获后仍能走直答，配图为空，不阻断文字问答
+        # VLM 抛错：策略捕获后降级用原始文字检索并走直答，配图为空，不阻断文字问答
         retriever = _FakeRetriever(text_hits=[_text_hit(0.9)])
         with mock.patch.object(rag_evidence.RAGRetriever, "shared", return_value=retriever), \
              mock.patch.object(vision.RAGRetriever, "shared", return_value=retriever), \
@@ -354,10 +354,12 @@ class TestImageDegradation(unittest.TestCase):
         result = next(e["result"] for e in events if e["kind"] == "result")
         self.assertEqual(result.steps[0]["mode"], "direct")
         self.assertEqual(result.display_images, [])
-        self.assertIn("② 视觉模型正在识别图片 …", statuses)
+        self.assertIn("① 视觉模型正在识别图片 …", statuses)
+        self.assertIn("② 正在检索本地知识库 …", statuses)
+        self.assertEqual(retriever.text_calls[0]["question"], "看图")
 
     def test_uploaded_image_covered_skips_pick_query(self):
-        # 带图且覆盖：不应再做"抽品种名"，配图来自图片证据；状态无③选图
+        # 带图且覆盖：先 VLM 再用描述+问题检索文本库与相似图；状态无③选图
         with tempfile.TemporaryDirectory() as tmp:
             img = Path(tmp) / "a.jpg"
             img.write_bytes(b"x")
@@ -370,11 +372,45 @@ class TestImageDegradation(unittest.TestCase):
         self.assertEqual(result.steps[0]["image"], True)
         self.assertEqual(len(result.display_images), 1)
         self.assertNotIn("③ 正在选取相关图鉴图片 …", statuses)
-        self.assertIn("② 视觉模型正在识别图片 …", statuses)
+        self.assertIn("① 视觉模型正在识别图片 …", statuses)
+        self.assertIn("② 正在检索本地知识库 …", statuses)
         self.assertIn("正在检索相似图片 …", statuses)
+        # 顺序：VLM 识图必须在文本检索之前
+        self.assertLess(
+            statuses.index("① 视觉模型正在识别图片 …"),
+            statuses.index("② 正在检索本地知识库 …"),
+        )
+        # 文本检索必须同时包含用户问题与 VLM 描述
+        self.assertEqual(len(h.retriever.text_calls), 1)
+        text_q = h.retriever.text_calls[0]["question"]
+        self.assertIn("七彩神仙鱼发黑怎么办", text_q)
+        self.assertIn("一条缩鳍的鱼", text_q)
         # 图片证据检索用的是 VLM 描述 + 问题，而非品种名抽取
         self.assertEqual(len(h.retriever.image_calls), 1)
         self.assertIn("一条缩鳍的鱼", h.retriever.image_calls[0]["query"])
+
+    def test_image_only_generic_prompt_uses_vlm_desc_for_text_search(self):
+        # 只传图不打字（入口自动填“请帮我诊断这张图片。”）时，直接用 VLM 描述检索 text_chunks
+        retriever = _FakeRetriever(text_hits=[_text_hit(0.88)], image_hits=[])
+        with mock.patch.object(rag_evidence.RAGRetriever, "shared", return_value=retriever), \
+             mock.patch.object(vision.RAGRetriever, "shared", return_value=retriever), \
+             mock.patch.object(strat_mod, "vlm_describe_image",
+                               return_value="金鱼体表有白色小点，略微缩鳍"), \
+             mock.patch.object(strat_mod, "direct_answer", return_value="诊断结果"):
+            events = list(DeterministicRAGStrategy().run_events(
+                request=AgentRequest(text="请帮我诊断这张图片。", session_id="g"),
+                decision=RouteDecision(domains=["fish"]),
+                bundle=_fake_bundle("fish"),
+                llm=lambda m: "x",
+                image_path="/tmp/white_spot.jpg",
+                domain="fish",
+            ))
+        result = next(e["result"] for e in events if e["kind"] == "result")
+        self.assertEqual(result.steps[0]["mode"], "direct")
+        self.assertEqual(
+            retriever.text_calls[0]["question"],
+            "金鱼体表有白色小点，略微缩鳍",
+        )
 
 
 if __name__ == "__main__":

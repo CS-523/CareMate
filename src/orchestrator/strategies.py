@@ -167,16 +167,42 @@ def build_user_query(question: str, history_text: str = "", evidence: str = "") 
     return "\n".join(pieces)
 
 
+_GENERIC_IMAGE_PROMPTS = frozenset({
+    "请帮我诊断这张图片。",
+    "请帮我诊断这张图片",
+    "请诊断这张图片",
+    "帮我看看这张图片",
+    "看看这张图",
+    "看图",
+})
+
+
+def _build_image_text_query(question: str, image_desc: str) -> str:
+    """结合用户文字与 VLM 图片描述构造文本知识库检索 query。
+
+    用户只上传图片未打字时，入口会填通用占位文案（如“请帮我诊断这张图片。”），
+    此时直接以 VLM 客观描述检索，避免通用模板稀释检索向量。
+    """
+    q = (question or "").strip()
+    desc = (image_desc or "").strip()
+    if not desc:
+        return q
+    if not q or q in _GENERIC_IMAGE_PROMPTS:
+        return desc
+    return f"{q}\n{desc}"
+
+
 class DeterministicRAGStrategy:
     """确定性检索分流策略（原 Gradio 内联流程，阶段二迁入编排层）。
 
-    步骤与迁移前的 ``script/gradio_app.py`` 完全一致：
-    1) 系统先做确定性文本检索，按最高相关度（``TEXT_STRONG_SCORE``=0.75）
+    步骤：
+    1) 若本轮带图片：先由 VLM 客观描述症状/品种，再将描述与用户问题一并
+       用于文本知识库和相似图鉴检索；VLM 故障降级为仅按文字检索，不阻断问答；
+    2) 系统做确定性文本检索，按最高相关度（``TEXT_STRONG_SCORE``=0.75）
        判定知识库是否覆盖；
-    2) 若本轮带图片：VLM 客观描述 → 描述检索相似图鉴；VLM 故障不阻断文字问答；
     3) 覆盖 → 直接据证据生成（不调任何工具）；未覆盖且允许联网 → ReAct 联网；
        未覆盖且不联网 → 基于弱证据谨慎作答；
-    4) 文字提问且覆盖时，先抽具体品种名再配品种图鉴。
+    4) 纯文字提问且覆盖时，先抽具体品种名再配品种图鉴。
 
     与 :class:`ReActStrategy` 共用同一 ``run(...)`` 关键字主参数，额外通过
     可选 kwargs 接收图片/联网/状态回调，CareAgent 门面不调用也不受影响。
@@ -212,27 +238,45 @@ class DeterministicRAGStrategy:
         evidence_parts: List[str] = []
         agent: Optional[ReActAgent] = None
 
-        # 1) 确定性文本知识库检索
-        yield status("① 正在检索本地知识库 …", citations)
-        text_evidence, text_cites, covered = gather_text_evidence(request.text, domain)
-        evidence_parts.append(text_evidence)
-        citations.extend(text_cites)
-
-        # 2) 图片：VLM 描述 + 相似图片（任何异常降级为纯文字）
+        # 1) 图片：先做 VLM 客观描述，使症状/品种信息能参与后续文本检索
+        image_desc = ""
         if image_path:
             try:
-                yield status("② 视觉模型正在识别图片 …", citations)
-                desc = vlm_describe_image(image_path)
-                yield status("正在检索相似图片 …", citations)
-                image_evidence, image_cites, display_images = gather_image_evidence(
-                    desc, request.text, domain
-                )
-                evidence_parts.append(image_evidence)
-                citations.extend(image_cites)
+                yield status("① 视觉模型正在识别图片 …", citations)
+                image_desc = (vlm_describe_image(image_path) or "").strip()
             except Exception as exc:  # noqa: BLE001 - VLM 故障不阻断文字问答
                 evidence_parts.append(
                     f"【图片识别失败】视觉模型暂时不可用（{type(exc).__name__}: {exc}），"
                     "请仅凭文字资料分析，或稍后重试图片诊断。"
+                )
+
+        # 2) 确定性文本知识库检索（有图且 VLM 成功时融合视觉描述检索）
+        text_step_label = (
+            "② 正在检索本地知识库 …" if image_path else "① 正在检索本地知识库 …"
+        )
+        yield status(text_step_label, citations)
+        text_query = (
+            _build_image_text_query(request.text, image_desc)
+            if image_desc
+            else request.text
+        )
+        text_evidence, text_cites, covered = gather_text_evidence(text_query, domain)
+        evidence_parts.append(text_evidence)
+        citations.extend(text_cites)
+
+        # 3) 相似图鉴检索（仅 VLM 成功时执行）
+        if image_desc:
+            try:
+                yield status("正在检索相似图片 …", citations)
+                image_evidence, image_cites, display_images = gather_image_evidence(
+                    image_desc, request.text, domain
+                )
+                evidence_parts.append(image_evidence)
+                citations.extend(image_cites)
+            except Exception as exc:  # noqa: BLE001 - 相似图检索异常不阻断文字问答
+                evidence_parts.append(
+                    f"【图片识别结果】{image_desc}\n"
+                    f"（相似图片检索失败：{type(exc).__name__}: {exc}）"
                 )
 
         evidence = "\n\n".join(p for p in evidence_parts if p)
