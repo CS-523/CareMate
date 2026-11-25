@@ -123,13 +123,42 @@ pip install playwright               # JS 渲染页面兜底（当前仅预留�
 | `VLM_DESCRIBE_MODEL` | Gradio 图片诊断时的视觉模型名 | `Qwen3-VL-4B-Instruct` |
 | `VLM_DESCRIBE_BASE_URL` | 图片诊断视觉模型端点 | `http://localhost:8001/v1` |
 
+### 2.4 启动本地对话 / 视觉模型服务（ms-swift 多卡部署）
+
+对话智能体与图片诊断默认连接本地 `ms-swift` 部署的 OpenAI 兼容端点（多卡独立常驻，支持自动故障切换）。机器为 V100 GPU 时需显式指定 `--torch_dtype float16`；使用 `swift` 自带的 `pt` 后端无需额外安装 vLLM。
+
+```bash
+# 主服务：4B-Instruct，绑定 1 号卡（工具调用与 VLM 识图默认主端点；首启自动从 ModelScope 下载权重）
+CUDA_VISIBLE_DEVICES=1 swift deploy \
+    --model Qwen/Qwen3-VL-4B-Instruct \
+    --infer_backend pt \
+    --torch_dtype float16 \
+    --host 0.0.0.0 --port 8001
+
+# 备用服务：2B-Instruct，绑定 0 号卡（4B 端点不可用时自动切换兜底）
+CUDA_VISIBLE_DEVICES=0 swift deploy \
+    --model Qwen/Qwen3-VL-2B-Instruct \
+    --infer_backend pt \
+    --torch_dtype float16 \
+    --host 0.0.0.0 --port 8000
+```
+
+> 说明：早期设计文档 [react_agent_plan.md](.trae/documents/react_agent_plan.md) 中曾以 `2B@8000` 为主、`4B@8001` 为备；当前代码（`src/react_agent.py`）已将 **`4B@8001` 设为默认主服务、承担图片诊断与工具调用，`2B@8000` 作为兜底备用**，两者的部署命令与端口不变。
+
+部署注意事项：
+
+- **验证服务与 model id**：启动后分别执行 `curl http://localhost:8001/v1/models`、`curl http://localhost:8000/v1/models` 确认返回正常（`swift deploy` 服务后的 model id 为不带 `Qwen/` 前缀的短名，如 `Qwen3-VL-4B-Instruct`）。
+- **推理后端切换**：单人交互场景 `pt` 后端即可；需要高并发时把 `--infer_backend pt` 改为 `vllm`（需另行安装），Agent 代码无需改动。
+- **更换更大模型**：若 GPU 为 32G 显存版本，可把 8001 端口服务替换为 `--model Qwen/Qwen3-VL-8B-Instruct`（16G 显存版本装不下，请勿更换），并在 `ChatLLM` / `VLM_DESCRIBE_MODEL` 中同步模型名。
+- **知识库检索与图片诊断**：除上述 `8000`/`8001` 对话与视觉服务外，使用本地知识库检索还需启动 `8002` 端口的文本 Embedding 服务（`Qwen/Qwen3-Embedding-0.6B`，部署命令见 [3.4 节](#34-向量库灌库scriptbuild_vector_storepy方案-41)）。
+
 ---
 
 ## 三、用法
 
 ### 3.1 启动对话智能体：`main.py`
 
-前提：本地已用 `swift deploy` 启动模型服务（默认 8000 / 8001 端口），或通过 `OPENAI_BASE_URL` 指定其他 OpenAI 兼容服务。
+前提：本地已用 `swift deploy` 启动模型服务（见 [2.4 节](#24-启动本地对话--视觉模型服务ms-swift-多卡部署)，默认 8001 / 8000 端口；若需检索本地知识库，还需启动 8002 端口 Embedding 服务），或通过 `OPENAI_BASE_URL` 指定其他 OpenAI 兼容服务。
 
 ```bash
 cd /remote-home/sunxiaoting/ybkong/swift

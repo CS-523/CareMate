@@ -292,7 +292,9 @@ class DeterministicRAGStrategy:
                 if image_query:
                     display_images = search_display_images(image_query, domain)
             yield status("④ 正在基于知识库资料生成回答 …", citations)
-            answer = direct_answer(request.text, evidence, llm=llm)
+            answer = direct_answer(
+                request.text, evidence, history_text=history_text, llm=llm
+            )
             mode = "direct"
         elif allow_web:
             yield status("③ 知识库未覆盖，Agent 正在联网检索 …", citations)
@@ -315,7 +317,11 @@ class DeterministicRAGStrategy:
         else:
             yield status("③ 知识库未覆盖，基于现有资料谨慎作答 …", citations)
             answer = direct_answer(
-                request.text, evidence, low_confidence=True, llm=llm
+                request.text,
+                evidence,
+                low_confidence=True,
+                history_text=history_text,
+                llm=llm,
             )
             mode = "cautious"
 

@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 import re
-from typing import Optional
+from typing import List, Optional
 
 from ..agent_policy import evidence_integrity_rules
 from ..react_agent import ChatLLM, LLMFn, ReActAgent, Tool
@@ -31,12 +31,32 @@ WEB_FALLBACK_PREAMBLE = (
 _SEARCH_LIMITS = {r"^(search_text|search_image|web_search|web_deep_search)$": 3}
 
 
+_MAX_HISTORY_CHARS = 2000
+
+
+def _clip_history(history_text: str, max_chars: int = _MAX_HISTORY_CHARS) -> str:
+    """过长的多轮历史只保留最近的完整行，避免挤占检索证据上下文。"""
+    text = (history_text or "").strip()
+    if len(text) <= max_chars:
+        return text
+    kept: List[str] = []
+    total = 0
+    for line in reversed(text.splitlines()):
+        added = len(line) + (1 if kept else 0)
+        if total + added > max_chars and kept:
+            break
+        kept.append(line)
+        total += added
+    return "\n".join(reversed(kept))
+
+
 def direct_answer(
     question: str,
     evidence: str,
     low_confidence: bool = False,
     web_available: bool = False,
     llm: Optional[LLMFn] = None,
+    history_text: str = "",
 ) -> str:
     """不走 ReAct 循环：直接让 LLM 基于已检索证据生成回答。
 
@@ -59,7 +79,15 @@ def direct_answer(
         "资料中没有的内容不要编造。直接输出回答正文。"
     )
     system = "\n".join(system_parts)
-    user = f"参考资料：\n{evidence}\n\n用户问题：{question}"
+    user_parts: List[str] = []
+    clipped_history = _clip_history(history_text)
+    if clipped_history:
+        user_parts.append(
+            f"对话历史（供你理解上下文与指代，不要重复回答旧问题）：\n{clipped_history}"
+        )
+    user_parts.append(f"参考资料：\n{evidence}")
+    user_parts.append(f"用户问题：{question}")
+    user = "\n\n".join(user_parts)
     for _ in range(2):
         raw = llm([
             {"role": "system", "content": system},

@@ -197,11 +197,12 @@ class _StrategyHarness:
         self.direct_calls = []
 
         def fake_direct_answer(question, evidence, low_confidence=False,
-                               web_available=False, llm=None):
+                               web_available=False, llm=None, history_text=""):
             self.direct_calls.append({
                 "low_confidence": low_confidence,
                 "web_available": web_available,
                 "evidence": evidence,
+                "history_text": history_text,
             })
             return direct_text
 
@@ -277,6 +278,7 @@ class TestDirectBranch(unittest.TestCase):
         self.assertEqual(result.answer, "直答正文")
         self.assertEqual(len(h.direct_calls), 1)
         self.assertFalse(h.direct_calls[0]["low_confidence"])
+        self.assertIn("上一轮", h.direct_calls[0]["history_text"])
         # 覆盖分支：抽出品种名 → 配图检索一次
         self.assertEqual(len(h.retriever.image_calls), 1)
         self.assertEqual(len(result.display_images), 1)
@@ -330,8 +332,32 @@ class TestCautiousBranch(unittest.TestCase):
         self.assertEqual(result.steps[0]["mode"], "cautious")
         self.assertEqual(len(h.direct_calls), 1)
         self.assertTrue(h.direct_calls[0]["low_confidence"])
+        self.assertIn("上一轮", h.direct_calls[0]["history_text"])
         self.assertEqual(statuses,
                          ["① 正在检索本地知识库 …", "③ 知识库未覆盖，基于现有资料谨慎作答 …"])
+
+    def test_direct_answer_injects_and_clips_history(self):
+        from src.orchestrator.rag_answer import direct_answer
+
+        captured = []
+
+        def fake_llm(messages):
+            captured.append(messages)
+            return "好的，建议升温到30℃"
+
+        long_history = "\n".join(f"用户：第{i}轮 " + ("x" * 200) for i in range(20))
+        ans = direct_answer(
+            "升温到多少度？",
+            "【知识库】升温 30~32℃",
+            history_text=long_history,
+            llm=fake_llm,
+        )
+        self.assertEqual(ans, "好的，建议升温到30℃")
+        user_msg = captured[0][1]["content"]
+        self.assertIn("对话历史", user_msg)
+        # 保留最近几轮，最早期轮次被截掉
+        self.assertIn("第19轮", user_msg)
+        self.assertNotIn("第0轮", user_msg)
 
 
 class TestImageDegradation(unittest.TestCase):
