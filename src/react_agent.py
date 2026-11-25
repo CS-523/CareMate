@@ -742,6 +742,32 @@ Final Answer: 给用户的最终回答
         return fallback
 
 
+def build_openai_client(
+    *,
+    base_url: str,
+    api_key: str,
+    timeout: float = 60.0,
+    max_retries: int = 2,
+):
+    """构造 OpenAI 客户端；访问本地地址时忽略系统代理，避免 502。"""
+    import httpx
+    from openai import OpenAI
+
+    host = (urlparse(base_url).hostname or "").lower()
+    http_client = (
+        httpx.Client(trust_env=False, timeout=timeout)
+        if host in {"localhost", "127.0.0.1", "::1", "0.0.0.0"}
+        else None
+    )
+    return OpenAI(
+        api_key=api_key,
+        base_url=base_url,
+        timeout=timeout,
+        max_retries=max_retries,
+        http_client=http_client,
+    )
+
+
 class ChatLLM:
     """ms-swift（``swift deploy``）OpenAI 兼容端点的聊天客户端。
 
@@ -772,8 +798,6 @@ class ChatLLM:
         timeout: float = 60.0,
         verbose: bool = False,
     ) -> None:
-        from openai import OpenAI  # 延迟导入，未安装 openai 也不影响核心功能
-
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.verbose = verbose
@@ -791,8 +815,8 @@ class ChatLLM:
         for candidate in candidates:
             url = candidate.base_url or global_base_url
             if url not in clients:
-                clients[url] = OpenAI(
-                    api_key=resolved_api_key, base_url=url, timeout=timeout
+                clients[url] = build_openai_client(
+                    base_url=url, api_key=resolved_api_key, timeout=timeout
                 )
             self._targets.append((candidate, clients[url]))
 

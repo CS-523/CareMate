@@ -18,22 +18,23 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..rag_retriever import RAGRetriever, VectorStoreUnavailable
-from ..react_agent import ChatLLM
+from ..react_agent import ChatLLM, build_openai_client
 from .rag_evidence import IMAGE_DISPLAY_K, collect_display_images
 
 
 def vlm_describe_image(image_path: str) -> str:
     """调用 swift deploy 的 Qwen3-VL 端点描述图片，聚焦症状/品种等可观察细节。"""
-    from openai import OpenAI
-
     base_url = os.getenv("VLM_DESCRIBE_BASE_URL", "http://localhost:8001/v1")
     model = os.getenv("VLM_DESCRIBE_MODEL", "Qwen3-VL-4B-Instruct")
     mime = mimetypes.guess_type(image_path)[0] or "image/jpeg"
     with open(image_path, "rb") as f:
         b64 = base64.b64encode(f.read()).decode()
 
-    client = OpenAI(api_key=os.getenv("OPENAI_API_KEY", "EMPTY"),
-                    base_url=base_url, timeout=90)
+    client = build_openai_client(
+        base_url=base_url,
+        api_key=os.getenv("OPENAI_API_KEY", "EMPTY"),
+        timeout=90,
+    )
     prompt = (
         "请仔细观察这张图片。如果是观赏鱼，描述：鱼种（若可判断）、体表异常"
         "（白点/白膜/溃烂/发黑/出血等）、鱼鳍与游动状态；如果是植物，描述："

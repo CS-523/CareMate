@@ -139,8 +139,9 @@ class AgentRuntime:
         iterations = config.max_iterations if max_iterations is None else max_iterations
         self._react = ReActStrategy(max_iterations=iterations)
         self._rag = DeterministicRAGStrategy()
-        # 联网兜底 Agent 按"激活领域元组"缓存复用（与入口 bundle 同源构造）
-        self._web_agents: Dict[Tuple[str, ...], Any] = {}
+        # 联网兜底配置按"激活领域元组"缓存不可变 DomainBundle；每次请求构造独立
+        # ReActAgent，避免并发请求共享 agent.trace 等可变状态
+        self._web_bundles: Dict[Tuple[str, ...], DomainBundle] = {}
 
     # ------------------------------------------------------------------ #
     # 公共组装
@@ -172,13 +173,12 @@ class AgentRuntime:
         )
 
     def _get_web_agent(self, domain_ids: Tuple[str, ...]) -> Any:
-        """联网兜底 Agent（按领域缓存）；工具/规则全部来自注册中心 bundle。"""
-        if domain_ids not in self._web_agents:
-            web_bundle = self.build_bundle(list(domain_ids), include_web=True)
-            self._web_agents[domain_ids] = build_web_react_agent(
-                web_bundle, llm=self.llm
+        """联网兜底 Agent（bundle 按领域缓存，Agent 实例按请求新建以保证并发安全）。"""
+        if domain_ids not in self._web_bundles:
+            self._web_bundles[domain_ids] = self.build_bundle(
+                list(domain_ids), include_web=True
             )
-        return self._web_agents[domain_ids]
+        return build_web_react_agent(self._web_bundles[domain_ids], llm=self.llm)
 
     # ------------------------------------------------------------------ #
     # CLI 路径：意图路由 → ReAct 策略 → 记忆/档案回写

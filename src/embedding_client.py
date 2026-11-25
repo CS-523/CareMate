@@ -18,6 +18,7 @@ import subprocess
 import threading
 import time
 from typing import List, Optional, Sequence
+from urllib.parse import urlparse
 
 
 # Qwen3-Embedding 官方推荐的检索查询指令（仅查询侧使用；灌库文档不加指令）
@@ -51,13 +52,21 @@ class RemoteTextEmbedder:
 
     def _get_client(self):
         if self._client is None:
+            import httpx
             from openai import OpenAI
 
+            host = (urlparse(self.base_url).hostname or "").lower()
+            http_client = (
+                httpx.Client(trust_env=False, timeout=self.timeout)
+                if host in {"localhost", "127.0.0.1", "::1", "0.0.0.0"}
+                else None
+            )
             self._client = OpenAI(
                 api_key=os.environ.get("EMBEDDING_API_KEY", "EMPTY"),
                 base_url=self.base_url,
                 timeout=self.timeout,
                 max_retries=0,  # 重试由本类统一控制（配合并发与退避）
+                http_client=http_client,
             )
         return self._client
 
