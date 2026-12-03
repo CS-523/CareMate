@@ -19,7 +19,7 @@ from __future__ import annotations
 import html as html_lib
 import json
 import re
-import socket
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -30,19 +30,24 @@ from typing import List, Optional, Tuple
 _UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 _TIMEOUT = 15
 _FETCH_LIMIT_BYTES = 512 * 1024   # read_webpage 最多下载 512KB
-_TEXT_LIMIT = 3000                # 单页正文字符上限
+# 单页正文字符上限：与 react_agent._OBSERVATION_MAX_CHARS（2000）对齐，
+# 避免 Observation 二次截断把末尾内容白白丢弃
+_TEXT_LIMIT = 2000
 
 # 搜索请求的最小间隔（秒），降低被反爬封禁的概率
 _LAST_SEARCH_TS = 0.0
 _SEARCH_INTERVAL = 0.8
+_THROTTLE_LOCK = threading.Lock()
 
 
 def _throttle() -> None:
     global _LAST_SEARCH_TS
-    wait = _SEARCH_INTERVAL - (time.monotonic() - _LAST_SEARCH_TS)
-    if wait > 0:
-        time.sleep(wait)
-    _LAST_SEARCH_TS = time.monotonic()
+    # 加锁保证多线程并发联网时节流间隔仍然生效，避免竞态导致限流失效
+    with _THROTTLE_LOCK:
+        wait = _SEARCH_INTERVAL - (time.monotonic() - _LAST_SEARCH_TS)
+        if wait > 0:
+            time.sleep(wait)
+        _LAST_SEARCH_TS = time.monotonic()
 
 # --------------------------------------------------------------------------- #
 # HTTP 基础
@@ -52,10 +57,10 @@ def _throttle() -> None:
 def _http_get(url: str, timeout: float = _TIMEOUT) -> bytes:
     if not url.startswith(("http://", "https://")):
         raise ValueError("URL 必须以 http:// 或 https:// 开头")
-    socket.setdefaulttimeout(timeout)
+    # 超时按请求传递，不用 socket.setdefaulttimeout（会污染整个进程的全局默认超时）
     req = urllib.request.Request(url, headers={"User-Agent": _UA, "Accept-Language": "zh-CN,zh;q=0.9"})
     try:
-        with urllib.request.urlopen(req) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.read(_FETCH_LIMIT_BYTES)
     except urllib.error.HTTPError as exc:
         raise RuntimeError(f"HTTP {exc.code}：{url}") from exc
@@ -182,6 +187,28 @@ def _web_search(query: str, max_results: int = 5) -> List[Tuple[str, str, str]]:
         return []
 
 
+def _unified_search(query: str, max_results: int = 5) -> Tuple[List[Tuple[str, str, str]], str]:
+    """统一搜索入口：优先走流水线多源（Tavily/SearXNG/ddgs，带缓存），
+    任何异常再退回内置 360/Bing，保证离线环境行为不变。
+
+    返回 ([(标题, 链接, 摘要), ...], 搜索源描述)。
+    """
+    try:
+        from script.web_search_pipeline import make_cache, search_one_query
+
+        items, used, _errors = search_one_query(
+            query, max_results=max_results, cache=make_cache()
+        )
+        if items:
+            return (
+                [(item.title, item.url, item.snippet or "") for item in items[:max_results]],
+                ",".join(used),
+            )
+    except Exception:  # noqa: BLE001 - 流水线不可用时静默退回内置源
+        pass
+    return _web_search(query, max_results), "builtin-360/bing"
+
+
 def web_search(query: str, max_results: int = 5) -> str:
     """联网搜索网页，返回多条结果（标题、链接、摘要）。
 
@@ -191,33 +218,13 @@ def web_search(query: str, max_results: int = 5) -> str:
     """
     max_results = max(1, min(int(max_results), 8))
 
-    # 优先走流水线多源（Tavily/SearXNG/ddgs，代理可用时即命中），
-    # 任何异常再退回内置 360/Bing，保证离线环境行为不变
-    try:
-        from script.web_search_pipeline import make_cache, search_one_query
-
-        items, used, _errors = search_one_query(
-            query, max_results=max_results, cache=make_cache()
-        )
-        if items:
-            lines = [
-                f"关键词：{query}，共 {len(items)} 条结果（搜索源：{','.join(used)}）："
-            ]
-            for i, item in enumerate(items[:max_results], 1):
-                lines.append(f"\n{i}. {item.title}\n   链接：{item.url}")
-                if item.snippet:
-                    lines.append(f"   摘要：{item.snippet}")
-            return "\n".join(lines)
-    except Exception:  # noqa: BLE001 - 流水线不可用时静默退回内置源
-        pass
-
-    results = _web_search(query, max_results)
+    results, source = _unified_search(query, max_results)
     if not results:
         return (
             f"没有搜索到与 {query!r} 相关的结果（搜索引擎可能暂时限流）。"
             "可换一组关键词重试；如果是查某个具体名词（人物/电影/植物/概念），改用 lookup_baike。"
         )
-    lines = [f"关键词：{query}，共 {len(results)} 条结果（搜索源：builtin-360/bing）："]
+    lines = [f"关键词：{query}，共 {len(results)} 条结果（搜索源：{source}）："]
     for i, (title, link, snippet) in enumerate(results, 1):
         lines.append(f"\n{i}. {title}\n   链接：{link}")
         if snippet:
@@ -283,10 +290,9 @@ def _find_html_redirect(page: str, base_url: str) -> str:
 
 
 def _fetch_text(url: str, _hops: int = 0) -> str:
-    socket.setdefaulttimeout(_TIMEOUT)
     req = urllib.request.Request(url, headers={"User-Agent": _UA, "Accept-Language": "zh-CN,zh;q=0.9"})
     try:
-        with urllib.request.urlopen(req) as resp:
+        with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
             content_type = resp.headers.get("Content-Type", "")
             raw = resp.read(_FETCH_LIMIT_BYTES)
             final_url = resp.geturl()
@@ -313,11 +319,14 @@ def read_webpage(url: str) -> str:
 
     参数 url 为完整网址（http/https）。适合在 web_search 拿到链接后阅读全文；
     搜索引擎的 JS/meta 中转跳转可自动跟随一跳。
-    正文较长时只返回前 3000 字符。
+    正文较长时只返回前 2000 字符（与 Observation 上限对齐）。
     """
     text = _fetch_text(url)
     if len(text) > _TEXT_LIMIT:
-        text = text[:_TEXT_LIMIT] + f"\n...（网页正文已截断，共 {len(text)} 字符）"
+        # 为截断提示预留空间，保证最终输出不超过 _TEXT_LIMIT，
+        # 避免 react_agent 的 Observation 截断把提示语一并切掉
+        note = f"\n...（网页正文已截断，共 {len(text)} 字符）"
+        text = text[: _TEXT_LIMIT - len(note)] + note
     return text or "已读取页面，但未提取到有效正文（可能是登录墙或纯脚本页面）。"
 
 
@@ -468,9 +477,9 @@ def plant_care_guide(plant: str) -> str:
         if abstract:
             lines.append(f"\n百科概述（{card['title']}）：{abstract}")
 
-    # 2) 联网检索养护经验
+    # 2) 联网检索养护经验（与 web_search 共用统一多源检索与缓存）
     query = f"{plant} 的养护方法 浇水 光照 施肥 注意事项"
-    results = _web_search(query, max_results=5)
+    results, _source = _unified_search(query, max_results=5)
     if results:
         lines.append("\n网上养护经验：")
         for i, (title, link, snippet) in enumerate(results, 1):

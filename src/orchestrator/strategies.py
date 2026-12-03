@@ -80,6 +80,26 @@ def _extract_citations(answer: str, steps: List[Dict[str, Any]]) -> List[str]:
     return citations[:10]
 
 
+def _collect_safety_warnings(
+    decision: RouteDecision,
+    bundle: DomainBundle,
+    steps: List[Dict[str, Any]],
+) -> List[str]:
+    """高风险路由或实际调用了敏感工具时，统一收集领域安全提示。
+
+    所有编排策略共用本函数，保证安全警告跨策略一致露出。
+    """
+    sensitive_tools = {spec.name for spec in bundle.tools if spec.risk == RISK_SENSITIVE}
+    used_sensitive = any(step.get("action") in sensitive_tools for step in steps)
+    if decision.risk != RISK_HIGH and not used_sensitive:
+        return []
+    warnings: List[str] = []
+    for rule in bundle.safety_rules.values():
+        if rule not in warnings:
+            warnings.append(rule)
+    return warnings
+
+
 class ReActStrategy:
     """单循环 ReAct 策略：简单问答、寒暄与工具数较少的请求。"""
 
@@ -133,14 +153,7 @@ class ReActStrategy:
         steps = list(agent.trace)
 
         citations = _extract_citations(answer, steps)
-
-        safety_warnings: List[str] = []
-        sensitive_tools = {spec.name for spec in bundle.tools if spec.risk == RISK_SENSITIVE}
-        used_sensitive = any(step.get("action") in sensitive_tools for step in steps)
-        if decision.risk == RISK_HIGH or used_sensitive:
-            for rule in bundle.safety_rules.values():
-                if rule not in safety_warnings:
-                    safety_warnings.append(rule)
+        safety_warnings = _collect_safety_warnings(decision, bundle, steps)
 
         return AgentResult(
             answer=answer,
@@ -288,7 +301,7 @@ class DeterministicRAGStrategy:
             # 上传图的配图已在第 2 步取得
             if not image_path:
                 yield status("③ 正在选取相关图鉴图片 …", citations)
-                image_query = pick_image_query(request.text)
+                image_query = pick_image_query(request.text, llm=llm)
                 if image_query:
                     display_images = search_display_images(image_query, domain)
             yield status("④ 正在基于知识库资料生成回答 …", citations)
@@ -339,6 +352,7 @@ class DeterministicRAGStrategy:
             domains=[spec.id for spec in bundle.specs],
             route=decision,
             citations=citations,
+            safety_warnings=_collect_safety_warnings(decision, bundle, steps),
             steps=steps,
             display_images=display_images,
         )

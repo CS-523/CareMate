@@ -136,13 +136,23 @@ class DedupPipeline:
         return item
 
     @staticmethod
-    def _signature(text: str, n: int = 10) -> set:
+    def _signature(text: str, n: int = 10, sample: int = 200) -> set:
         compact = re.sub(r"\s+", "", text)
         if len(compact) < n:
             return set()
         grams = {compact[i:i + n] for i in range(len(compact) - n + 1)}
-        # 抽样控制内存
-        return set(list(grams)[:200])
+        if len(grams) <= sample:
+            return grams
+        # 稳定哈希最小值采样（类 MinHash）：与 set 迭代顺序无关，
+        # 相同文本在任何进程/任意 PYTHONHASHSEED 下得到相同子集。
+        hashed = sorted(
+            (int.from_bytes(
+                hashlib.blake2b(gram.encode("utf-8"), digest_size=8).digest(),
+                "little",
+            ), gram)
+            for gram in grams
+        )
+        return {gram for _, gram in hashed[:sample]}
 
 
 class JsonlExportPipeline:

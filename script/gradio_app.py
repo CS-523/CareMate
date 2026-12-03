@@ -77,9 +77,20 @@ def _gallery_items(images: List[Dict[str, Any]]) -> List[Tuple[str, str]]:
     return items
 
 
-def _assistant_messages(answer: str, images: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """组装助手文字回答；若命中书籍图鉴，在文末附带图鉴目录提示。"""
+def _assistant_messages(
+    answer: str,
+    images: List[Dict[str, Any]],
+    safety_warnings: List[str] = (),
+) -> List[Dict[str, Any]]:
+    """组装助手文字回答；高风险场景在文首露出安全提示，命中图鉴时在文末附目录。"""
     text = answer or ""
+    if safety_warnings:
+        text = (
+            "⚠️ **安全提示**\n"
+            + "\n".join(f"- {rule}" for rule in safety_warnings)
+            + "\n\n---\n\n"
+            + text
+        )
     if images:
         notes = [
             f"{i}. {im['caption']} — {im['cite']}（相似度 {im['score']:.2f}）"
@@ -232,7 +243,9 @@ def respond(
         )
         return
 
-    final_history = base_history + _assistant_messages(result.answer, result.display_images)
+    final_history = base_history + _assistant_messages(
+        result.answer, result.display_images, result.safety_warnings
+    )
     gallery_items = _gallery_items(result.display_images)
     tail = f"（另附 {len(gallery_items)} 张书籍图鉴）" if gallery_items else ""
     yield (

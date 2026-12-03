@@ -18,54 +18,64 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..rag_retriever import RAGRetriever, VectorStoreUnavailable
-from ..react_agent import ChatLLM, build_openai_client
+from ..react_agent import ChatLLM, LLMFn, ModelCandidate, _DEFAULT_CANDIDATES
 from .rag_evidence import IMAGE_DISPLAY_K, collect_display_images
 
 
+def _vlm_candidates() -> List[ModelCandidate]:
+    """VLM 候选端点：主用环境变量配置（默认 8001），自动追加默认主备中的其余候选。
+
+    与 :class:`ChatLLM` 的 ``8001 → 8000`` 主备切换保持一致，主端点连接失败/
+    模型未加载/5xx 时自动降级到备用端点。
+    """
+    primary = ModelCandidate(
+        name=os.getenv("VLM_DESCRIBE_MODEL", "Qwen3-VL-4B-Instruct"),
+        base_url=os.getenv("VLM_DESCRIBE_BASE_URL", "http://localhost:8001/v1"),
+    )
+    candidates = [primary]
+    for name, url in _DEFAULT_CANDIDATES:
+        if name != primary.name or url != primary.base_url:
+            candidates.append(ModelCandidate(name=name, base_url=url))
+    return candidates
+
+
 def vlm_describe_image(image_path: str) -> str:
-    """调用 swift deploy 的 Qwen3-VL 端点描述图片，聚焦症状/品种等可观察细节。"""
-    base_url = os.getenv("VLM_DESCRIBE_BASE_URL", "http://localhost:8001/v1")
-    model = os.getenv("VLM_DESCRIBE_MODEL", "Qwen3-VL-4B-Instruct")
+    """调用 swift deploy 的 Qwen3-VL 端点描述图片，聚焦症状/品种等可观察细节。
+
+    复用 :class:`ChatLLM` 的主备候选自动故障切换，与主问答 LLM 端点策略一致。
+    """
     mime = mimetypes.guess_type(image_path)[0] or "image/jpeg"
     with open(image_path, "rb") as f:
         b64 = base64.b64encode(f.read()).decode()
 
-    client = build_openai_client(
-        base_url=base_url,
-        api_key=os.getenv("OPENAI_API_KEY", "EMPTY"),
-        timeout=90,
-    )
+    llm = ChatLLM(models=_vlm_candidates(), max_tokens=512, timeout=90)
     prompt = (
         "请仔细观察这张图片。如果是观赏鱼，描述：鱼种（若可判断）、体表异常"
         "（白点/白膜/溃烂/发黑/出血等）、鱼鳍与游动状态；如果是植物，描述："
         "植物种类（若可判断）、叶片/茎/根的异常（发黄/斑点/腐烂/虫痕等）。"
         "只描述客观可见内容，不要给出治疗方案。"
     )
-    completion = client.chat.completions.create(
-        model=model,
-        messages=[{
-            "role": "user",
-            "content": [
-                {"type": "text", "text": prompt},
-                {"type": "image_url",
-                 "image_url": {"url": f"data:{mime};base64,{b64}"}},
-            ],
-        }],
-        temperature=0.0,
-        max_tokens=512,
-    )
-    return completion.choices[0].message.content.strip()
+    return llm([{
+        "role": "user",
+        "content": [
+            {"type": "text", "text": prompt},
+            {"type": "image_url",
+             "image_url": {"url": f"data:{mime};base64,{b64}"}},
+        ],
+    }]).strip()
 
 
-def pick_image_query(question: str) -> Optional[str]:
+def pick_image_query(question: str, llm: Optional[LLMFn] = None) -> Optional[str]:
     """提取一个最值得配书籍图鉴的具体观赏鱼/植物品种名。
 
     疾病治疗、水质/饲养操作、泛称（鱼/花/水草/乌龟）等没有具体品种时返回 None，
     避免用整句去 CLIP 匹配到错位的品种图（如问白点病却配出"红白鹦鹉"）。
     任何异常都安全降级为不配图。
+
+    优先复用调用方（编排策略）传入的 ``llm``，未传入时才自建轻量客户端。
     """
     try:
-        llm = ChatLLM(max_tokens=40, timeout=40)
+        llm = llm or ChatLLM(max_tokens=40, timeout=40)
         system = (
             "你只做一件事：判断用户问题是否围绕某个【具体的观赏鱼或花草植物品种】，"
             "且配一张该品种的图鉴图片会有帮助。\n"

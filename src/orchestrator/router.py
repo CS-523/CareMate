@@ -80,9 +80,14 @@ class IntentRouter:
     ) -> RouteDecision:
         """对当前用户消息做路由；``recent_texts`` 用于识别话题延续。"""
         text = (text or "").strip()
-        context_text = "\n".join([*recent_texts, text])
 
-        rule_domains, rule_scores = self._rule_domains(context_text)
+        # 当前消息优先计分：避免上一轮高频命中把本轮新话题（仅 1 次命中）
+        # 压过 ``_SECONDARY_HIT_THRESHOLD`` 造成话题切换误判；
+        # 仅当当前消息未命中任何领域时，才拼接历史做"话题延续"兜底。
+        rule_domains, rule_scores = self._rule_domains(text)
+        if not rule_domains and recent_texts:
+            context_text = "\n".join([*recent_texts, text])
+            rule_domains, rule_scores = self._rule_domains(context_text)
         decision: Optional[RouteDecision] = None
         if self.use_llm:
             decision = self._llm_route(text, rule_domains, rule_scores)

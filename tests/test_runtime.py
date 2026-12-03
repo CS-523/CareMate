@@ -4,7 +4,7 @@
 纯本地测试：不调用真实 LLM、GPU、网络与向量库。重点校验：
 - 入口配置（EntryConfig）决定工具授权：CLI 全量、Gradio 最小白名单、联网追加；
 - run_deterministic_events 事件透传、参数下发、由 Runtime 统一绑定 search_domains；
-- 联网 Agent 按领域缓存且只运行一次；
+- 联网 bundle 按领域缓存，ReActAgent 每次请求新建（避免并发共享 agent.trace）；
 - CLI respond() 走 ReAct 路径（规则路由寒暄直答，不触碰工具/向量库）。
 
 运行：cd <repo> && python -m unittest tests.test_runtime -v
@@ -141,25 +141,40 @@ class TestDeterministicDispatch(unittest.TestCase):
         self.assertEqual(kwargs["history_text"], "历史")
         self.assertEqual(agent.runs, 0)
 
-    def test_context_bound_and_web_agent_cached(self):
+    def test_context_bound_and_web_agent_per_request(self):
+        from unittest import mock
+
         agent = _FakeAgent()
         rt = _gradio_runtime()
-        # 预置假联网 agent（避免构造真实 ReActAgent），Runtime 按 ("fish",) 缓存键取用
-        rt._web_agents[("fish",)] = agent
         rec = _RecordingRagStrategy(agent)
         rt._rag = rec
 
-        events = list(rt.run_deterministic_events(
-            text="未覆盖问题", domain="fish", allow_web=True,
-        ))
+        # 用假 agent 工厂替代真实 ReActAgent 构造，Runtime 每次联网都调用它
+        with mock.patch(
+            "src.orchestrator.runtime.build_web_react_agent", return_value=agent
+        ) as factory:
+            events = list(rt.run_deterministic_events(
+                text="未覆盖问题", domain="fish", allow_web=True,
+            ))
         # 联网 agent 恰好运行一次（请求上下文由真实策略在 agent.run 内绑定，
         # 见 tests.test_deterministic_strategy 的跨线程用例）
         self.assertEqual(agent.runs, 1)
+        self.assertEqual(factory.call_count, 1)
         # 联网 bundle 含 web 工具
         tool_names = {s.name for s in rec.calls[0]["bundle"].tools}
         self.assertIn("web_search", tool_names)
-        # 缓存：同一领域取同一对象，不同领域不同 key
-        self.assertIs(rt._get_web_agent(("fish",)), agent)
+        # bundle 按领域缓存且不可变复用；agent 实例每次新建（并发安全）
+        self.assertIn(("fish",), rt._web_bundles)
+        bundle = rt._web_bundles[("fish",)]
+        with mock.patch(
+            "src.orchestrator.runtime.build_web_react_agent",
+            side_effect=lambda b, llm=None: _FakeAgent(),
+        ) as factory2:
+            a1 = rt._get_web_agent(("fish",))
+            a2 = rt._get_web_agent(("fish",))
+        self.assertIsNot(a1, a2)
+        self.assertIs(factory2.call_args_list[0].args[0], bundle)
+        self.assertIs(factory2.call_args_list[1].args[0], bundle)
         self.assertEqual(events[-1]["result"].route.domains, ["fish"])
 
 
@@ -217,12 +232,16 @@ class TestCrossContextGenerator(unittest.TestCase):
         # contextvar token 在另一个 Context reset，抛 "different Context"
         rt = _gradio_runtime()
         agent = _FakeAgent()
-        rt._web_agents[("fish",)] = agent
         rt._rag = _RecordingRagStrategy(agent)
 
-        events = _drain_each_next_in_new_thread(
-            rt.run_deterministic_events(text="未覆盖", domain="fish", allow_web=True)
-        )
+        from unittest import mock
+
+        with mock.patch(
+            "src.orchestrator.runtime.build_web_react_agent", return_value=agent
+        ):
+            events = _drain_each_next_in_new_thread(
+                rt.run_deterministic_events(text="未覆盖", domain="fish", allow_web=True)
+            )
         self.assertEqual(events[0]["text"], "① 状态")
         self.assertEqual(events[-1]["kind"], "result")
         self.assertEqual(agent.runs, 1)
