@@ -123,7 +123,7 @@ export const ExploreHub: React.FC<ExploreHubProps> = ({
 
       if (platform === 'all' || platform === 'bilibili') {
         promises.push(
-          searchBilibili(q, biliOrder, dom, biliCreds).then((res) => {
+          searchBilibili(q, biliOrder, dom, biliCreds, settings, sameOriginFastapi).then((res) => {
             if (res.note) note = res.note;
             return res.items;
           }),
@@ -133,7 +133,7 @@ export const ExploreHub: React.FC<ExploreHubProps> = ({
       if (platform === 'all' || platform === 'tieba' || platform === 'forum') {
         const tiebaPlat =
           platform === 'tieba' ? 'tieba' : platform === 'forum' ? 'forum' : 'all';
-        promises.push(searchTieba(q, tiebaPlat, dom).then((res) => res.items));
+        promises.push(searchTieba(q, tiebaPlat, dom, settings, sameOriginFastapi).then((res) => res.items));
       }
 
       const settled = await Promise.all(promises);
@@ -161,6 +161,8 @@ export const ExploreHub: React.FC<ExploreHubProps> = ({
         cleanBv,
         settings.enableVideoWindowSec,
         biliCreds,
+        settings,
+        sameOriginFastapi,
       );
       const card: ExternalMediaCard = {
         id: `bili_${info.bvid}`,
@@ -214,6 +216,8 @@ export const ExploreHub: React.FC<ExploreHubProps> = ({
         card.bvid,
         settings.enableVideoWindowSec,
         biliCreds,
+        settings,
+        sameOriginFastapi,
       );
       setExpandedSubtitles((prev) => ({
         ...prev,

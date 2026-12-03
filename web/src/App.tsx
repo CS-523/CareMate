@@ -121,11 +121,12 @@ export default function App() {
     }
   }, [ingestJobs]);
 
-  const refreshHealth = useCallback(async () => {
-    const status = await checkBackendHealth(settings, kbItems);
+  const refreshHealth = useCallback(async (overrideSettings?: CareMateSettings) => {
+    const activeSettings = overrideSettings ?? settings;
+    const status = await checkBackendHealth(activeSettings, kbItems);
     setHealth(status);
     if (status.mode === 'fastapi' && status.connected) {
-      const remoteItems = await fetchFastapiKbItems(settings, status.sameOriginFastapi);
+      const remoteItems = await fetchFastapiKbItems(activeSettings, status.sameOriginFastapi);
       if (remoteItems && remoteItems.length > 0) {
         setKbItems((prev) => {
           const customLocal = prev.filter((p) => p.isCustom);
@@ -472,6 +473,8 @@ export default function App() {
       <BiliCredsModal
         open={biliModalOpen}
         creds={biliCreds}
+        settings={settings}
+        sameOriginFastapi={health.sameOriginFastapi}
         onChange={setBiliCreds}
         onClose={() => setBiliModalOpen(false)}
       />

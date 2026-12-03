@@ -55,6 +55,14 @@ function resolveFastapiBase(
   return null;
 }
 
+function resolveApiAssetUrl(url: string | undefined, base: string | null): string | undefined {
+  if (!url) return url;
+  if (base && url.startsWith('/api/')) {
+    return `${base}${url}`;
+  }
+  return url;
+}
+
 export async function checkBackendHealth(
   settings: CareMateSettings,
   localKb: KnowledgeRecord[],
@@ -66,29 +74,38 @@ export async function checkBackendHealth(
     crawledNotes: localKb.filter((i) => i.collection === 'crawled_notes').length,
   };
 
+  const customExternalUrl =
+    settings.useFastapiBackend &&
+    isSafeHttpUrl(settings.fastapiUrl) &&
+    (typeof window === 'undefined' ||
+      normalizeBaseUrl(settings.fastapiUrl) !== window.location.origin);
+
   // 1) Auto-detect if this built web/dist is being served directly by script/fastapi_server.py
-  try {
-    const sameResp = await fetch('/api/health', { signal: AbortSignal.timeout(3000) });
-    if (sameResp.ok) {
-      const data = (await sameResp.json()) as {
-        mode?: string;
-        stats?: BackendHealthStatus['stats'];
-        gradioMounted?: boolean;
-      };
-      if (data.mode === 'fastapi') {
-        return {
-          mode: 'fastapi',
-          connected: true,
-          sameOriginFastapi: true,
-          checkedAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
-          message: '已自动接入同源 CareMate FastAPI 后端（单端口直连本地小模型与 Chroma）',
-          stats: data.stats || localStats,
-          gradioMounted: Boolean(data.gradioMounted),
+  //    (unless the user explicitly configured a different external FastAPI URL to test/use)
+  if (!customExternalUrl) {
+    try {
+      const sameResp = await fetch('/api/health', { signal: AbortSignal.timeout(3000) });
+      if (sameResp.ok) {
+        const data = (await sameResp.json()) as {
+          mode?: string;
+          stats?: BackendHealthStatus['stats'];
+          gradioMounted?: boolean;
         };
+        if (data.mode === 'fastapi') {
+          return {
+            mode: 'fastapi',
+            connected: true,
+            sameOriginFastapi: true,
+            checkedAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+            message: '已自动接入同源 CareMate FastAPI 后端（单端口直连本地小模型与 Chroma）',
+            stats: data.stats || localStats,
+            gradioMounted: Boolean(data.gradioMounted),
+          };
+        }
       }
+    } catch {
+      // ignore and check external FastAPI if configured
     }
-  } catch {
-    // ignore and check external FastAPI if configured
   }
 
   // 2) Check externally configured FastAPI URL
@@ -156,7 +173,10 @@ export async function fetchFastapiKbItems(
     if (!resp.ok) return null;
     const data = (await resp.json()) as { items?: KnowledgeRecord[] };
     if (Array.isArray(data.items) && data.items.length > 0) {
-      return data.items;
+      return data.items.map((item) => ({
+        ...item,
+        imageUrl: resolveApiAssetUrl(item.imageUrl, base),
+      }));
     }
     return null;
   } catch {
@@ -177,9 +197,12 @@ export async function syncSettingsToFastapi(
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
+        llmEndpoint: settings.llmEndpoint,
         llmModel: settings.llmModel,
+        vlmModel: settings.vlmModel,
         embeddingEndpoint: settings.embeddingEndpoint,
         embeddingModel: settings.embeddingModel,
+        clipModel: settings.clipModel,
         textStrongScore: settings.textStrongScore,
         textWeakScore: settings.textWeakScore,
         topK: settings.topK,
@@ -209,33 +232,39 @@ export async function searchBilibili(
   order: string,
   domain: CareDomain,
   creds: BilibiliSessionCredentials,
+  settings?: CareMateSettings,
+  sameOriginFastapi?: boolean,
 ): Promise<{
   items: ExternalMediaCard[];
   channel: string;
   note?: string;
 }> {
+  const base = settings ? resolveFastapiBase(settings, sameOriginFastapi) ?? '' : '';
   const cookie = assembleBiliCookieHeader(creds);
   const params = new URLSearchParams({ keyword, order, domain });
-  const resp = await fetch(`/api/bilibili/search?${params.toString()}`, {
-    headers: cookie ? { 'X-Bili-Cookie': cookie } : undefined,
-  });
-  if (!resp.ok) {
-    throw new Error(`B站检索请求失败 (HTTP ${resp.status})`);
-  }
-  return (await resp.json()) as {
-    items: ExternalMediaCard[];
-    channel: string;
-    note?: string;
-  };
+    const resp = await fetch(`${base}/api/bilibili/search?${params.toString()}`, {
+      headers: cookie ? { 'X-Bili-Cookie': cookie } : undefined,
+    });
+    if(!resp.ok) {
+      throw new Error(`B站检索请求失败 (HTTP ${resp.status})`);
+}
+return (await resp.json()) as {
+  items: ExternalMediaCard[];
+  channel: string;
+  note?: string;
+};
 }
 
 export async function searchTieba(
   keyword: string,
   platform: 'all' | 'tieba' | 'forum',
   domain: CareDomain,
+  settings?: CareMateSettings,
+  sameOriginFastapi?: boolean,
 ): Promise<{ items: ExternalMediaCard[] }> {
+  const base = settings ? resolveFastapiBase(settings, sameOriginFastapi) ?? '' : '';
   const params = new URLSearchParams({ keyword, platform, domain });
-  const resp = await fetch(`/api/tieba/search?${params.toString()}`);
+  const resp = await fetch(`${base}/api/tieba/search?${params.toString()}`);
   if (!resp.ok) {
     throw new Error(`贴吧与论坛检索失败 (HTTP ${resp.status})`);
   }
@@ -246,6 +275,8 @@ export async function fetchBilibiliVideoDetails(
   bvid: string,
   windowSec: number,
   creds: BilibiliSessionCredentials,
+  settings?: CareMateSettings,
+  sameOriginFastapi?: boolean,
 ): Promise<{
   bvid: string;
   title: string;
@@ -258,9 +289,10 @@ export async function fetchBilibiliVideoDetails(
   subtitleStatus: string;
   segments: VideoSubtitleSegment[];
 }> {
+  const base = settings ? resolveFastapiBase(settings, sameOriginFastapi) ?? '' : '';
   const cookie = assembleBiliCookieHeader(creds);
   const resp = await fetch(
-    `/api/bilibili/video/${encodeURIComponent(bvid)}?windowSec=${encodeURIComponent(String(windowSec))}`,
+    `${base}/api/bilibili/video/${encodeURIComponent(bvid)}?windowSec=${encodeURIComponent(String(windowSec))}`,
     {
       headers: cookie ? { 'X-Bili-Cookie': cookie } : undefined,
     },
@@ -274,16 +306,19 @@ export async function fetchBilibiliVideoDetails(
 
 export async function verifyBilibiliCredentials(
   creds: BilibiliSessionCredentials,
+  settings?: CareMateSettings,
+  sameOriginFastapi?: boolean,
 ): Promise<{ reachable: boolean; isLogin: boolean; uname?: string; message: string }> {
+  const base = settings ? resolveFastapiBase(settings, sameOriginFastapi) ?? '' : '';
   const cookie = assembleBiliCookieHeader(creds);
-  const resp = await fetch('/api/bilibili/verify', {
-    method: 'POST',
-    headers: cookie ? { 'X-Bili-Cookie': cookie } : undefined,
-  });
-  if (!resp.ok) {
-    throw new Error(`检测请求失败 (HTTP ${resp.status})`);
-  }
-  return await resp.json();
+    const resp = await fetch(`${base}/api/bilibili/verify`, {
+      method: 'POST',
+      headers: cookie ? { 'X-Bili-Cookie': cookie } : undefined,
+    });
+    if(!resp.ok) {
+      throw new Error(`检测请求失败 (HTTP ${resp.status})`);
+}
+return await resp.json();
 }
 
 export async function ingestBilibiliToFastapi(
@@ -380,33 +415,33 @@ export async function streamCareMateChat(
   const cookie = assembleBiliCookieHeader(params.creds);
   const payload = useFastapi
     ? {
-        text: params.text,
-        session_id: 'caremate-web-session',
-        domain: params.domain,
-        allow_web: params.allowWeb,
-        history_text: params.historyText,
-        image_base64: params.imageBase64 || null,
-      }
+      text: params.text,
+      session_id: 'caremate-web-session',
+      domain: params.domain,
+      allow_web: params.allowWeb,
+      history_text: params.historyText,
+      image_base64: params.imageBase64 || null,
+    }
     : {
-        text: params.text,
-        domain: params.domain,
-        allowWeb: params.allowWeb,
-        hasImage: Boolean(params.imageBase64),
-        strongThreshold: params.settings.textStrongScore,
-        weakThreshold: params.settings.textWeakScore,
-        topK: params.settings.topK,
-        kbItems: params.kbItems.map((k) => ({
-          id: k.id,
-          collection: k.collection,
-          domain: k.domain,
-          title: k.title,
-          citation: k.citation,
-          content: k.content,
-          imageUrl: k.imageUrl,
-          url: k.url,
-          enabled: k.enabled,
-        })),
-      };
+      text: params.text,
+      domain: params.domain,
+      allowWeb: params.allowWeb,
+      hasImage: Boolean(params.imageBase64),
+      strongThreshold: params.settings.textStrongScore,
+      weakThreshold: params.settings.textWeakScore,
+      topK: params.settings.topK,
+      kbItems: params.kbItems.map((k) => ({
+        id: k.id,
+        collection: k.collection,
+        domain: k.domain,
+        title: k.title,
+        citation: k.citation,
+        content: k.content,
+        imageUrl: k.imageUrl,
+        url: k.url,
+        enabled: k.enabled,
+      })),
+    };
 
   const resp = await fetch(endpoint, {
     method: 'POST',
@@ -446,7 +481,14 @@ export async function streamCareMateChat(
         if (parsed.kind === 'status') {
           callbacks.onStatus(parsed.text || '', parsed.citations || []);
         } else if (parsed.kind === 'result' && parsed.result) {
-          callbacks.onResult(parsed.result);
+          const result = parsed.result;
+          if (Array.isArray(result.displayImages)) {
+            result.displayImages = result.displayImages.map((im: DisplayImageItem) => ({
+              ...im,
+              url: resolveApiAssetUrl(im.url, fastapiBase) || im.url,
+            }));
+          }
+          callbacks.onResult(result);
         } else if (parsed.kind === 'error') {
           callbacks.onError(parsed.message || '推理处理异常');
         }

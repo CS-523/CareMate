@@ -1,12 +1,14 @@
 import React, { useState } from 'react';
 import { CheckCircle2, KeyRound, Loader2, ShieldCheck, Trash2, X } from 'lucide-react';
 import { hasBiliCredentials, verifyBilibiliCredentials } from '../services/caremateApi';
-import { BilibiliSessionCredentials } from '../types/caremate';
+import { BilibiliSessionCredentials, CareMateSettings } from '../types/caremate';
 import { HelpTooltip } from './HelpTooltip';
 
 interface BiliCredsModalProps {
   open: boolean;
   creds: BilibiliSessionCredentials;
+  settings?: CareMateSettings;
+  sameOriginFastapi?: boolean;
   onChange: (next: BilibiliSessionCredentials) => void;
   onClose: () => void;
 }
@@ -14,6 +16,8 @@ interface BiliCredsModalProps {
 export const BiliCredsModal: React.FC<BiliCredsModalProps> = ({
   open,
   creds,
+  settings,
+  sameOriginFastapi,
   onChange,
   onClose,
 }) => {
@@ -30,7 +34,7 @@ export const BiliCredsModal: React.FC<BiliCredsModalProps> = ({
     setTesting(true);
     setTestResult(null);
     try {
-      const res = await verifyBilibiliCredentials(creds);
+      const res = await verifyBilibiliCredentials(creds, settings, sameOriginFastapi);
       setTestResult(res);
     } catch (err) {
       setTestResult({

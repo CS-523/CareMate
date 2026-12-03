@@ -33,7 +33,7 @@ interface SettingsViewProps {
   health: BackendHealthStatus;
   biliCreds: BilibiliSessionCredentials;
   onUpdateSettings: (next: CareMateSettings) => void;
-  onTestHealth: () => Promise<void>;
+  onTestHealth: (overrideSettings?: CareMateSettings) => Promise<void>;
   onOpenBiliCreds: () => void;
   onOpenBookUpload: () => void;
 }
@@ -72,7 +72,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const handleTestConnection = async () => {
     setTesting(true);
     onUpdateSettings(draft);
-    await onTestHealth();
+    await onTestHealth(draft);
     setTesting(false);
   };
 
@@ -189,17 +189,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 impact="开启但后端未启动时，提问会提示无法连接，随时可关闭切回预览模式。"
               />
             </div>
-            <label className="flex items-center justify-between px-3.5 py-2 rounded-lg border border-[#D8D1C4] bg-[#FAF9F6] cursor-pointer">
+            <label
+              className={`flex items-center justify-between px-3.5 py-2 rounded-lg border border-[#D8D1C4] bg-[#FAF9F6] ${
+                health.sameOriginFastapi ? 'opacity-80 cursor-not-allowed' : 'cursor-pointer'
+              }`}
+            >
               <span className="text-xs text-[#1B2420]">
-                {draft.useFastapiBackend ? '直连我的 Python 小模型后端' : '使用内置预览模式（免 GPU）'}
+                {health.sameOriginFastapi
+                  ? '已由同源 FastAPI 单端口接管'
+                  : draft.useFastapiBackend
+                    ? '直连我的 Python 小模型后端'
+                    : '使用内置预览模式（免 GPU）'}
               </span>
               <input
                 type="checkbox"
-                checked={draft.useFastapiBackend}
+                checked={Boolean(health.sameOriginFastapi) || draft.useFastapiBackend}
+                disabled={Boolean(health.sameOriginFastapi)}
                 onChange={(e) =>
                   setDraft({ ...draft, useFastapiBackend: e.target.checked })
                 }
-                className="h-4 w-4 accent-[#0F6B73] cursor-pointer"
+                className="h-4 w-4 accent-[#0F6B73] cursor-pointer disabled:cursor-not-allowed"
               />
             </label>
           </div>
@@ -211,17 +220,22 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </label>
               <HelpTooltip
                 title="FastAPI 服务基础地址"
-                description="指向您在 CS-523/CareMate 仓库启动的 FastAPI 桥接服务地址（支持 http://localhost:8000 或您的公网/内网穿透域名）。浏览器会直接与该地址通信并支持 SSE 流式输出。"
-                recommended="http://localhost:8000"
-                impact="需确保后端已启动且启用了 CORS 跨域允许（下方提供的 fastapi_server.py 已默认配好）。"
+                description="指向您在仓库启动的 FastAPI 后端服务地址（默认 http://localhost:7861）。若通过 uvicorn script.fastapi_server:app --host 0.0.0.0 --port 7861 单端口同源访问，系统会自动直连。"
+                recommended="http://localhost:7861"
+                impact="需确保后端已启动且启用了 CORS 跨域允许（script/fastapi_server.py 已默认配好）。"
               />
             </div>
             <input
               type="url"
-              value={draft.fastapiUrl}
+              value={
+                health.sameOriginFastapi && typeof window !== 'undefined'
+                  ? window.location.origin
+                  : draft.fastapiUrl
+              }
+              disabled={Boolean(health.sameOriginFastapi)}
               onChange={(e) => setDraft({ ...draft, fastapiUrl: e.target.value })}
-              placeholder="http://localhost:8000"
-              className="w-full rounded-lg border border-[#D8D1C4] bg-white px-3 py-2 text-xs font-mono text-[#1B2420] focus:outline-none focus:border-[#0F6B73]"
+              placeholder="http://localhost:7861"
+              className="w-full rounded-lg border border-[#D8D1C4] bg-white px-3 py-2 text-xs font-mono text-[#1B2420] focus:outline-none focus:border-[#0F6B73] disabled:bg-[#FAF9F6] disabled:text-[#5A6760] disabled:cursor-not-allowed"
             />
           </div>
 
@@ -252,9 +266,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 CS-523/CareMate 专用 FastAPI 桥接脚本（{FASTAPI_BRIDGE_FILENAME}）
               </span>
               <HelpTooltip
-                title="FastAPI + Gradio 共存桥接脚本"
-                description="您的 GitHub 仓库目前已有完善的 AgentRuntime 和 Gradio 页面，但尚缺 FastAPI 路由层。把这份脚本直接放进仓库的 script/fastapi_server.py 启动，即可同时开放 /api/* 给本网页并保留 /gradio 原界面。"
-                recommended="uvicorn script.fastapi_server:app --port 8000"
+                title="FastAPI 后端服务脚本"
+                description="仓库已内置 script/fastapi_server.py，默认同时提供 /api/* 后端接口与 web/dist 静态前端托管，只需执行 uvicorn script.fastapi_server:app --host 0.0.0.0 --port 7861 即可一键启动。"
+                recommended="uvicorn script.fastapi_server:app --host 0.0.0.0 --port 7861"
               />
             </div>
             <div className="flex items-center gap-2">
@@ -317,8 +331,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </label>
               <HelpTooltip
                 title="对话主模型服务地址"
-                description="您使用 vLLM / ms-swift / Ollama 在本地部署的 OpenAI 兼容推理接口地址，对应仓库 src/react_agent.py 中的 ChatLLM 端点。"
-                recommended="http://localhost:8000/v1"
+                description="您使用 vLLM / ms-swift / Ollama 在本地部署的 OpenAI 兼容推理接口地址，对应仓库 src/react_agent.py 中的 ChatLLM 主端点（4B 默认 8001，2B 备选 8000）。"
+                recommended="http://localhost:8001/v1"
               />
             </div>
             <input
@@ -412,8 +426,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </label>
               <HelpTooltip
                 title="跨模态图像编码器（LocalImageEmbedder）"
-                description="用于支撑「以文搜图」与「以图搜图」的图文统一空间编码器，将查询匹配到 Chroma images 集合中的 3,872 张书籍图鉴。"
-                recommended="Chinese-CLIP-ViT-B-16"
+                description="用于支撑「以文搜图」与「以图搜图」的图文统一空间编码器，对应 src/embedding_client.py 中的 LocalImageEmbedder，匹配 Chroma images 集合中的书籍图鉴。"
+                recommended="Chinese-CLIP-ViT-L/14"
               />
             </div>
             <input

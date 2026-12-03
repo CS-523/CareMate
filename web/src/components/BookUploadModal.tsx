@@ -233,6 +233,8 @@ export const BookUploadModal: React.FC<BookUploadModalProps> = ({
         cleanBv,
         settings.enableVideoWindowSec,
         biliCreds,
+        settings,
+        sameOriginFastapi,
       );
       if (settings.useFastapiBackend || sameOriginFastapi) {
         try {

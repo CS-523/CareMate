@@ -1,28 +1,29 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""CareMate 一体化 FastAPI 服务（托管 web/dist + 对接本地小模型 AgentRuntime + 挂载原 /gradio）。
+"""CareMate 前后端分离 FastAPI 后端服务。
 
-放置位置（二选一，均自动识别仓库根目录）：
-  1) 推荐：直接放在 CS-523/CareMate 根目录（与 main.py 同级）
-     启动命令：uvicorn fastapi_server:app --host 0.0.0.0 --port 7861
-  2) 或放在 CS-523/CareMate/script/fastapi_server.py
-     启动命令：uvicorn script.fastapi_server:app --host 0.0.0.0 --port 7861
+职责定位（纯 API 后端）：
+  - 对接本地 `AgentRuntime`（`POST /api/chat/stream` SSE 流式问答）
+  - 提供 Chroma 向量库状态与知识条目查询（`GET /api/health`, `GET /api/kb/items`）
+  - 提供书籍图鉴安全静态访问（`GET /api/files/book-image`）
+  - 提供 B 站视频检索/字幕分段/入库与贴吧社区检索（`/api/bilibili/*`, `/api/tieba/search`）
+  - 提供新书籍上传落盘到 `data/{fish,flower}/`（`POST /api/kb/upload-book`）
 
-打包前端步骤：
-    cd web
-    npm install --legacy-peer-deps --registry=https://registry.npmmirror.com
-    npm run build
-    cd ..
-# npm install --legacy-peer-deps --registry=https://registry.npmmirror.com
-访问入口：
-  - 新版 CareMate 工作台（自动直连本地后端）：http://localhost:7861/
-  - 原有 Gradio 调试页面（共存）：            http://localhost:7861/gradio
-  - 后端健康检查与 Chroma 统计：              http://localhost:7861/api/health
+启动方式（仓库根目录）：
+  uvicorn script.fastapi_server:app --host 0.0.0.0 --port 7861
+
+前后端分离与单端口启动说明：
+  - 前后端代码完全隔离：`web/` 为独立 React 前端工程，`script/fastapi_server.py` 为纯 API 后端。
+  - 若已打包 `web/dist`（`cd web && npm run build`），本服务默认自动托管静态产物，
+    只需一条命令 `uvicorn script.fastapi_server:app --host 0.0.0.0 --port 7861` 即可同时访问前端与后端 API。
+  - 若开发时单独启动 Vite/Express，也可设置 `CAREMATE_SERVE_WEB_DIST=0` 关闭静态托管。
+  - 如需同时在本端口挂载原 Gradio 调试页（`/gradio`），可设置 `CAREMATE_MOUNT_GRADIO=1`。
 """
 from __future__ import annotations
 
 import base64
 import json
+import logging
 import os
 import re
 import sys
@@ -45,15 +46,21 @@ from pydantic import BaseModel  # noqa: E402
 
 from src.log_setup import configure_logging  # noqa: E402
 from src.orchestrator import AgentRuntime, GRADIO_ENTRY  # noqa: E402
+from src.rag_retriever import _resolve_image_path  # noqa: E402
 from src.react_agent import ChatLLM  # noqa: E402
 
 configure_logging()
+logger = logging.getLogger(__name__)
 
 DATA_ROOT = (REPO_ROOT / "data").resolve()
 WEB_DIST_DIR = (REPO_ROOT / "web" / "dist").resolve()
 
-app = FastAPI(title="CareMate Local Model & Web Server", version="1.2.0")
+GRADIO_MOUNTED = False
+WEB_DIST_MOUNTED = False
 
+app = FastAPI(title="CareMate API Server", version="2.0.0")
+
+# 前后端分离：允许独立前端域名/端口跨域访问（不使用 cookie 凭证，仅使用自定义 Header）
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -62,7 +69,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# 与 script/gradio_app.py 完全一致的运行时构造
+# 与 script/gradio_app.py 对齐的确定性 RAG + 联网兜底运行时
 RUNTIME = AgentRuntime(
     ChatLLM(max_tokens=1024, timeout=120),
     config=GRADIO_ENTRY,
@@ -71,9 +78,12 @@ RUNTIME = AgentRuntime(
 )
 
 RUNTIME_SETTINGS: Dict[str, Any] = {
+    "llmEndpoint": "http://localhost:8001/v1",
     "llmModel": "Qwen3-VL-4B-Instruct",
+    "vlmModel": "Qwen3-VL-4B-Instruct",
     "embeddingEndpoint": "http://localhost:8002/v1",
     "embeddingModel": "Qwen3-Embedding-0.6B",
+    "clipModel": "Chinese-CLIP-ViT-L/14",
     "textStrongScore": 0.75,
     "textWeakScore": 0.55,
     "topK": 5,
@@ -106,6 +116,57 @@ def _bili_get_json(url: str, user_cookie: str = "", timeout: float = 12.0) -> Di
     req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+
+def _fetch_bilibili_info_with_cookie(bvid: str, cookie: str = "") -> Dict[str, Any]:
+    """线程安全地拉取 B 站视频元信息与 CC 字幕（不修改 process_videos 全局头）。"""
+    clean_cookie = _sanitize_cookie(cookie)
+    if not clean_cookie:
+        from script.process_videos import fetch_bilibili_info_and_subtitles
+
+        return fetch_bilibili_info_and_subtitles(bvid)
+
+    view = _bili_get_json(
+        f"https://api.bilibili.com/x/web-interface/view?bvid={bvid}",
+        user_cookie=clean_cookie,
+    )
+    if view.get("code") != 0:
+        raise RuntimeError(f"获取 B 站视频信息失败：{view.get('message')}")
+    data = view["data"]
+    cid = data.get("cid")
+    title = data.get("title", bvid)
+    uploader = (data.get("owner") or {}).get("name", "")
+    desc = data.get("desc", "")
+    duration = int(data.get("duration", 0) or 0)
+
+    subtitles: List[Dict[str, Any]] = []
+    if cid:
+        player = _bili_get_json(
+            f"https://api.bilibili.com/x/player/v2?bvid={bvid}&cid={cid}",
+            user_cookie=clean_cookie,
+        )
+        sub_list = ((player.get("data") or {}).get("subtitle") or {}).get("subtitles") or []
+        if sub_list:
+            sub_url = sub_list[0].get("subtitle_url", "")
+            if sub_url.startswith("//"):
+                sub_url = "https:" + sub_url
+            if sub_url:
+                sub_json = _bili_get_json(sub_url, user_cookie=clean_cookie)
+                for item in sub_json.get("body") or []:
+                    subtitles.append({
+                        "start": float(item.get("from", 0.0)),
+                        "end": float(item.get("to", 0.0)),
+                        "text": str(item.get("content", "")).strip(),
+                    })
+    return {
+        "bvid": bvid,
+        "title": title,
+        "uploader": uploader,
+        "desc": desc,
+        "duration": duration,
+        "url": f"https://www.bilibili.com/video/{bvid}",
+        "subtitles": subtitles,
+    }
 
 
 def _book_image_url(abs_or_rel_path: str) -> str:
@@ -163,14 +224,21 @@ def health() -> Dict[str, Any]:
                 stats[key] = client.get_collection(col_name).count()
             except Exception:
                 stats[key] = 0
+        try:
+            text_col = client.get_collection(vs.TEXT_COLLECTION)
+            crawled = text_col.get(where={"source_type": "web"}, include=[])
+            stats["crawledNotes"] = len(crawled.get("ids") or [])
+        except Exception:
+            stats["crawledNotes"] = 0
     except Exception:
         pass
 
     return {
         "ok": True,
         "mode": "fastapi",
+        "architecture": "decoupled",
         "gradioMounted": GRADIO_MOUNTED,
-        "webDistMounted": WEB_DIST_DIR.exists(),
+        "webDistMounted": WEB_DIST_MOUNTED,
         "stats": stats,
         "settings": RUNTIME_SETTINGS,
     }
@@ -186,19 +254,43 @@ def update_settings(payload: Dict[str, Any]) -> Dict[str, Any]:
     RUNTIME_SETTINGS.update(payload)
     try:
         from src import rag_retriever
+        from src.orchestrator import rag_evidence
 
         if "textStrongScore" in payload:
-            rag_retriever.TEXT_STRONG_SCORE = float(payload["textStrongScore"])
+            strong = float(payload["textStrongScore"])
+            rag_retriever.TEXT_STRONG_SCORE = strong
+            rag_evidence.TEXT_STRONG_SCORE = strong
         if "textWeakScore" in payload:
             rag_retriever.TEXT_WEAK_SCORE = float(payload["textWeakScore"])
-    except Exception:
-        pass
+        if "maxIterations" in payload:
+            max_iter = max(1, min(20, int(payload["maxIterations"])))
+            RUNTIME._react.max_iterations = max_iter
+        if "llmModel" in payload or "llmEndpoint" in payload:
+            llm_model = str(RUNTIME_SETTINGS.get("llmModel") or "Qwen3-VL-4B-Instruct").strip()
+            llm_endpoint = str(RUNTIME_SETTINGS.get("llmEndpoint") or "http://localhost:8001/v1").strip()
+            if llm_model and llm_endpoint:
+                RUNTIME.llm = ChatLLM(
+                    models=llm_model,
+                    base_url=llm_endpoint,
+                    max_tokens=1024,
+                    timeout=120,
+                )
+        if "vlmModel" in payload:
+            vlm_model = str(payload["vlmModel"] or "").strip()
+            if vlm_model:
+                os.environ["VLM_DESCRIBE_MODEL"] = vlm_model
+        if "llmEndpoint" in payload:
+            llm_endpoint = str(payload["llmEndpoint"] or "").strip()
+            if llm_endpoint:
+                os.environ["VLM_DESCRIBE_BASE_URL"] = llm_endpoint
+    except Exception as exc:
+        logger.warning("同步运行时参数失败: %s", exc)
     return {"ok": True, "settings": RUNTIME_SETTINGS}
 
 
 @app.get("/api/kb/items")
 def list_kb_items(limit: int = Query(default=60, ge=1, le=200)) -> Dict[str, Any]:
-    """从 Chroma 向量库读取书籍文本块、书籍图鉴与视频分段供前端知识库展示。"""
+    """从 Chroma 向量库读取书籍/网页文本块、书籍图鉴与视频分段供前端知识库展示。"""
     records: List[Dict[str, Any]] = []
     try:
         from src import vector_store as vs
@@ -221,16 +313,22 @@ def list_kb_items(limit: int = Query(default=60, ge=1, le=200)) -> Dict[str, Any
                     m = meta or {}
                     dom = m.get("domain") if m.get("domain") in ("fish", "flower") else "fish"
                     if col_key == "text_chunks":
-                        book = m.get("book") or m.get("source") or "本地书籍"
+                        is_web = m.get("source_type") == "web"
+                        book = m.get("book") or m.get("source") or ("网页笔记" if is_web else "本地书籍")
                         chap = m.get("chapter_path") or ""
                         pages = m.get("pages") or ""
                         records.append({
                             "id": str(rid),
-                            "collection": "text_chunks",
+                            "collection": "crawled_notes" if is_web else "text_chunks",
                             "domain": dom,
-                            "title": f"《{book}》{(' · ' + chap) if chap else ''}",
-                            "sourceLabel": f"Chroma text_chunks · {m.get('parse_backend') or 'book'}",
-                            "citation": f"《{book}》{('· ' + chap) if chap else ''}{(' · 第 ' + str(pages) + ' 页') if pages else ''}",
+                            "title": f"{book}{(' · ' + chap) if chap else ''}" if is_web else f"《{book}》{(' · ' + chap) if chap else ''}",
+                            "sourceLabel": f"Chroma {'网页笔记' if is_web else 'text_chunks'} · {m.get('parse_backend') or ('web' if is_web else 'book')}",
+                            "citation": (
+                                f"{book} · {m.get('url') or ''}".strip(" ·")
+                                if is_web
+                                else f"《{book}》{('· ' + chap) if chap else ''}{(' · 第 ' + str(pages) + ' 页') if pages else ''}"
+                            ),
+                            "url": m.get("url") or "",
                             "content": str(doc or ""),
                             "chunkTokens": int(m.get("token_est") or 0) or None,
                             "enabled": True,
@@ -256,6 +354,7 @@ def list_kb_items(limit: int = Query(default=60, ge=1, le=200)) -> Dict[str, Any
                     else:
                         caption = m.get("caption") or "书籍图鉴"
                         book = m.get("source_book") or "专业图鉴"
+                        resolved_img = _resolve_image_path(m) or str(m.get("file") or "")
                         records.append({
                             "id": str(rid),
                             "collection": "images",
@@ -263,15 +362,16 @@ def list_kb_items(limit: int = Query(default=60, ge=1, le=200)) -> Dict[str, Any
                             "title": caption,
                             "sourceLabel": "书籍图鉴 · Chroma images",
                             "citation": f"《{book}》· 第 {m.get('page') or '?'} 页",
-                            "imageUrl": _book_image_url(str(m.get("file") or "")),
+                            "imageUrl": _book_image_url(resolved_img),
                             "content": str(m.get("context") or caption),
                             "enabled": True,
                             "createdAt": "Chroma 已入库",
                         })
-            except Exception:
+            except Exception as exc:
+                logger.warning("读取 collection %s 失败: %s", col_name, exc)
                 continue
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("读取 Chroma 知识库失败: %s", exc)
     return {"items": records}
 
 
@@ -282,8 +382,8 @@ def chat_stream(req: ChatStreamRequest):
     domain_id = domain_map.get(req.domain, None)
 
     temp_img_path: Optional[str] = None
-    if req.image_base64 and "," in req.image_base64:
-        _, b64_data = req.image_base64.split(",", 1)
+    if req.image_base64:
+        b64_data = req.image_base64.split(",", 1)[1] if "," in req.image_base64 else req.image_base64
         fd, temp_img_path = tempfile.mkstemp(suffix=".jpg")
         with os.fdopen(fd, "wb") as f:
             f.write(base64.b64decode(b64_data))
@@ -401,18 +501,10 @@ def bilibili_video_detail(
 ) -> Dict[str, Any]:
     if not re.fullmatch(r"BV[0-9A-Za-z]{10}", bvid):
         raise HTTPException(status_code=400, detail="无效的 BV 号格式")
-    from script.process_videos import (
-        _BILI_HEADERS as PV_HEADERS,
-        fetch_bilibili_info_and_subtitles,
-        format_mmss,
-        segment_subtitles,
-    )
+    from script.process_videos import format_mmss, segment_subtitles
 
-    cookie = _sanitize_cookie(x_bili_cookie)
-    if cookie:
-        PV_HEADERS["Cookie"] = cookie
     try:
-        info = fetch_bilibili_info_and_subtitles(bvid)
+        info = _fetch_bilibili_info_with_cookie(bvid, cookie=x_bili_cookie or "")
         raw_segs = segment_subtitles(
             info["subtitles"],
             bvid=info["bvid"],
@@ -448,14 +540,15 @@ def bilibili_video_detail(
         }
     except Exception as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
-    finally:
-        PV_HEADERS.pop("Cookie", None)
 
 
 @app.post("/api/bilibili/verify")
 def verify_bili(x_bili_cookie: Optional[str] = Header(default=None)) -> Dict[str, Any]:
     try:
-        nav = _bili_get_json("https://api.bilibili.com/x/web-interface/nav", user_cookie=_sanitize_cookie(x_bili_cookie))
+        nav = _bili_get_json(
+            "https://api.bilibili.com/x/web-interface/nav",
+            user_cookie=_sanitize_cookie(x_bili_cookie),
+        )
         d = nav.get("data") or {}
         is_login = bool(d.get("isLogin"))
         uname = d.get("uname") if is_login else None
@@ -475,32 +568,40 @@ def tieba_search(
     platform: str = Query(default="all"),
     domain: str = Query(default="auto"),
 ) -> Dict[str, Any]:
-    """复用您仓库的 web_search_pipeline（若已配置）进行贴吧与专业站点检索。"""
+    """复用仓库 script/web_search_pipeline.py 的 search_one_query 进行贴吧与专业社区检索。"""
     items: List[Dict[str, Any]] = []
+    note = ""
     try:
-        from script.web_search_pipeline import WebSearchPipeline
+        from script.web_search_pipeline import search_one_query
 
-        pipe = WebSearchPipeline()
-        q = f"site:tieba.baidu.com {keyword}" if platform == "tieba" else f"{keyword} 养鱼 养花 贴吧"
-        res = pipe.search(q, max_results=8)
-        for i, r in enumerate(res or []):
-            url = getattr(r, "url", None) or (r.get("url") if isinstance(r, dict) else "")
-            title = getattr(r, "title", None) or (r.get("title") if isinstance(r, dict) else "")
-            snippet = getattr(r, "snippet", None) or (r.get("snippet") if isinstance(r, dict) else "")
+        if platform == "tieba":
+            q = f"site:tieba.baidu.com {keyword}"
+        else:
+            dom_hint = "养花 园艺" if domain == "flower" else ("养鱼 水族" if domain == "fish" else "养鱼 养花")
+            q = f"{keyword} {dom_hint} 贴吧"
+        search_items, used_sources, errors = search_one_query(q, max_results=8)
+        for i, r in enumerate(search_items or []):
+            url = getattr(r, "url", "") or ""
+            title = getattr(r, "title", "") or url
+            snippet = getattr(r, "snippet", "") or ""
+            provider = getattr(r, "provider", "web_search") or "web_search"
             if url and url.startswith(("http://", "https://")):
                 items.append({
                     "id": f"web_{i}",
                     "platform": "tieba" if "tieba.baidu.com" in url else "forum",
                     "platformLabel": "百度贴吧" if "tieba.baidu.com" in url else "专业社区",
-                    "title": title or url,
+                    "title": title,
                     "url": url,
-                    "author": "web_search_pipeline",
-                    "snippet": snippet or "",
+                    "author": provider,
+                    "snippet": snippet,
                     "domain": "flower" if domain == "flower" else "fish",
                 })
-    except Exception:
-        pass
-    return {"keyword": keyword, "platform": platform, "items": items}
+        if not items and errors:
+            note = "；".join(f"{k}: {v}" for k, v in errors.items())
+    except Exception as exc:
+        logger.warning("贴吧/社区检索失败: %s", exc)
+        note = str(exc)
+    return {"keyword": keyword, "platform": platform, "note": note, "items": items}
 
 
 @app.post("/api/bilibili/ingest")
@@ -508,27 +609,19 @@ def ingest_bilibili_video(
     req: BilibiliIngestRequest,
     x_bili_cookie: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
-    """调用 script/process_videos.py 拉取字幕分段并灌入 Chroma video_segments。"""
+    """拉取字幕分段并灌入 Chroma video_segments。"""
     if not re.fullmatch(r"BV[0-9A-Za-z]{10}", req.bvid):
         raise HTTPException(status_code=400, detail="无效的 BV 号")
-    from script.process_videos import (
-        DEFAULT_VIDEOS_DIR,
-        _BILI_HEADERS as PV_HEADERS,
-        fetch_bilibili_info_and_subtitles,
-        save_segments,
-        segment_subtitles,
-    )
+    from script.process_videos import DEFAULT_VIDEOS_DIR, save_segments, segment_subtitles
 
-    cookie = _sanitize_cookie(x_bili_cookie)
-    if cookie:
-        PV_HEADERS["Cookie"] = cookie
+    safe_domain = "flower" if req.domain == "flower" else "fish"
     try:
-        info = fetch_bilibili_info_and_subtitles(req.bvid)
+        info = _fetch_bilibili_info_with_cookie(req.bvid, cookie=x_bili_cookie or "")
         segments = segment_subtitles(
             info["subtitles"],
             bvid=info["bvid"],
             title=info["title"],
-            domain=req.domain,
+            domain=safe_domain,
             base_url=info["url"],
             uploader=info["uploader"],
             desc=info["desc"],
@@ -536,6 +629,7 @@ def ingest_bilibili_video(
         )
         out_path = save_segments(segments, DEFAULT_VIDEOS_DIR / info["bvid"])
         ingested_chroma = False
+        chroma_message = ""
         try:
             from script.build_vector_store import ingest_videos
             from src import vector_store as vs
@@ -546,10 +640,12 @@ def ingest_bilibili_video(
                 base_url=RUNTIME_SETTINGS["embeddingEndpoint"],
                 model=RUNTIME_SETTINGS["embeddingModel"],
             )
-            ingest_videos(DEFAULT_VIDEOS_DIR, req.domain, embedder, client)
+            res = ingest_videos(DEFAULT_VIDEOS_DIR, safe_domain, embedder, client)
             ingested_chroma = True
-        except Exception:
+            chroma_message = f"已入库 {res.get('upserted', 0)} 条新分段"
+        except Exception as exc:
             ingested_chroma = False
+            chroma_message = f"分段 JSONL 已保存，但向量入库未完成：{exc}"
 
         return {
             "ok": True,
@@ -558,11 +654,10 @@ def ingest_bilibili_video(
             "chunksCreated": len(segments),
             "ingestedChroma": ingested_chroma,
             "outputPath": str(out_path),
+            "message": chroma_message,
         }
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
-    finally:
-        PV_HEADERS.pop("Cookie", None)
 
 
 @app.post("/api/kb/upload-book")
@@ -572,9 +667,9 @@ async def upload_book(
     chunk_tokens: int = Form(512),
     use_ocr: bool = Form(False),
 ) -> Dict[str, Any]:
-    """接收前端上传的新书籍，安全保存至 data/raw_books/{domain}/。"""
+    """接收前端上传的新书籍，安全保存至与 process_books.py 一致的 data/{fish,flower}/。"""
     safe_domain = "flower" if domain == "flower" else "fish"
-    raw_dir = (DATA_ROOT / "raw_books" / safe_domain).resolve()
+    raw_dir = (DATA_ROOT / safe_domain).resolve()
     raw_dir.mkdir(parents=True, exist_ok=True)
     safe_name = Path(file.filename or "uploaded_book.txt").name
     dest = (raw_dir / safe_name).resolve()
@@ -589,25 +684,27 @@ async def upload_book(
         "domain": safe_domain,
         "chunkTokens": chunk_tokens,
         "useOcr": use_ocr,
-        "message": f"书籍 {safe_name} 已保存至 {dest.relative_to(REPO_ROOT)}，可直接执行 process_books.py 与 build_vector_store.py 完成向量入库。",
+        "message": (
+            f"书籍 {safe_name} 已保存至 {dest.relative_to(REPO_ROOT)}，"
+            "可执行 python script/process_books.py 与 python script/build_vector_store.py 完成向量入库。"
+        ),
     }
 
 
-# 1) 可选挂载原 Gradio 页面到 /gradio（零冲突共存）
-GRADIO_MOUNTED = False
-try:
-    import gradio as gr
-    from script.gradio_app import build_ui
+# 可选兼容挂载（前后端分离模式下默认关闭，按需通过环境变量开启）
+if os.getenv("CAREMATE_MOUNT_GRADIO", "").strip() == "1":
+    try:
+        import gradio as gr
+        from script.gradio_app import build_ui
 
-    demo = build_ui()
-    app = gr.mount_gradio_app(app, demo, path="/gradio")
-    GRADIO_MOUNTED = True
-except Exception:
-    GRADIO_MOUNTED = False
+        demo = build_ui()
+        app = gr.mount_gradio_app(app, demo, path="/gradio")
+        GRADIO_MOUNTED = True
+    except Exception as exc:
+        logger.warning("挂载 /gradio 失败: %s", exc)
+        GRADIO_MOUNTED = False
 
-
-# 2) 托管前端构建产物 web/dist（单端口直接运行新版 CareMate 网页）
-if WEB_DIST_DIR.exists():
+if os.getenv("CAREMATE_SERVE_WEB_DIST", "1").strip() != "0" and WEB_DIST_DIR.exists():
     assets_dir = WEB_DIST_DIR / "assets"
     if assets_dir.exists():
         app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="web_assets")
@@ -623,6 +720,8 @@ if WEB_DIST_DIR.exists():
         if candidate.is_relative_to(WEB_DIST_DIR) and candidate.is_file():
             return FileResponse(candidate)
         return FileResponse(WEB_DIST_DIR / "index.html")
+
+    WEB_DIST_MOUNTED = True
 
 
 if __name__ == "__main__":
