@@ -158,6 +158,23 @@ CUDA_VISIBLE_DEVICES=9 swift deploy \
 - **更换更大模型**：若 GPU 为 32G 显存版本，可把 8001 端口服务替换为 `--model Qwen/Qwen3-VL-8B-Instruct`（16G 显存版本装不下，请勿更换），并在 `ChatLLM` / `VLM_DESCRIBE_MODEL` 中同步模型名。
 - **知识库检索与图片诊断**：`8001`/`8000` 负责对话与 VLM 识图，`8002` 负责知识库文本检索与灌库（更多灌库参数见 [3.4 节](#34-向量库灌库scriptbuild_vector_storepy方案-41)）。
 
+### 2.5 数据准备与目录放置（克隆仓库后必看）
+
+由于原始书籍、向量库和抓取缓存体积较大（合计 > 1GB），[`.gitignore`](.gitignore) 已忽略整个 `data/` 目录；新环境克隆仓库后，请按下面分工准备并放置文件：
+
+| 类别 | 你需要准备的文件 | 放置目录 | 生成/消费方式 |
+|---|---|---|---|
+| **养鱼书籍**（必选） | 养鱼相关 PDF / EPUB 电子书 | `data/fish/` | 运行 `script/process_books.py` 自动解析并分块 |
+| **养花书籍**（必选） | 养花相关 PDF / EPUB 电子书 | `data/flower/` | 运行 `script/process_books.py` 自动解析并分块 |
+| **书籍处理产物**（自动生成） | 无需手动准备 | `data/processed/<书名>/` | `process_books.py` 生成 `full.md`、`chunks.jsonl`、`images/` |
+| **爬虫增量数据**（可选） | 无需手动准备（或放入已有清洗 `*.jsonl`） | `data/crawled/<站点>/` | 运行 `script/run_crawler_ingest.py` 爬取并增量灌库 |
+| **教学视频字幕**（可选） | 本地 `.srt` 字幕 / `.mp4`（或直接传 B 站 BV 号） | 任意路径（产物落入 `data/processed_videos/<bvid>/`） | 运行 `script/process_videos.py --bvid ... --ingest` |
+| **向量数据库**（自动生成） | 无需手动准备（已有成品库可直接整目录拷入） | `data/vector_store/chroma/` | `script/build_vector_store.py` 自动构建并写入模型指纹 |
+| **检索同义词表**（随库自带） | 可按需增删病名/药名/俗称（支持热加载） | `src/retrieval_synonyms.json` | 被 `src/rag_retriever.py` 读取（可用 `RETRIEVAL_SYNONYMS_PATH` 覆盖） |
+| **联网搜索缓存**（自动生成） | 无需手动准备 | `data/web_cache/` | `web_deep_search` / `web_search_pipeline.py` 运行时自动写入 |
+
+> **最简初始化顺序**：将 PDF/EPUB 放入 `data/fish/` 与 `data/flower/` → 启动 `8002` Embedding 服务 → 执行 `python script/process_books.py` → 执行 `python script/build_vector_store.py` → 启动 `8001`/`8000` 模型并运行 `main.py` 或 `script/gradio_app.py`。
+
 ---
 
 ## 三、用法
@@ -608,23 +625,27 @@ swift/
 │   ├── agent_tools.py               # 工具集：搜索/读网页/深度搜索/天气/百科/花草养护
 │   ├── embedding_client.py          # 4.1 Qwen3-Embedding 远程编码器 + Chinese-CLIP 本地图片编码器
 │   ├── vector_store.py              # 4.1 Chroma collection schema / upsert / 模型指纹
-│   └── rag_retriever.py             # 4.2 RAG 检索封装（文本检索/以文搜图 + Agent 工具）
+│   ├── rag_retriever.py             # 4.2 混合检索（BM25+向量+RRF+精排）/ 视频检索
+│   └── retrieval_synonyms.json      # 检索侧可插拔同义词表（支持热加载）
 ├── script/
 │   ├── process_books.py             # 3.2.1 书籍 PDF/EPUB 处理流水线
+│   ├── process_videos.py            # B 站/本地教学视频字幕分段与入库流水线
+│   ├── run_crawler_ingest.py        # 爬虫抓取 + 增量灌库闭环脚本
 │   ├── web_search_pipeline.py       # 3.2.4 网页搜索（全文抓取+过滤）流水线
-│   ├── build_vector_store.py        # 4.1 向量库灌库
+│   ├── build_vector_store.py        # 4.1 向量库灌库（书籍/爬虫/视频）
 │   ├── gradio_app.py                # Gradio 网页界面（多轮对话+图片诊断）
 │   └── train.sh
 ├── crawler/                         # 3.2.2 Scrapy 爬虫工程
 │   ├── scrapy.cfg
 │   └── care_spider/                 # 配置/Item/管道 + 五个站点 Spider
-└── data/
-    ├── fish/                        # 养鱼原始书籍（PDF/EPUB）
-    ├── flower/                      # 养花原始书籍（PDF/EPUB）
-    ├── processed/                   # 书籍处理产物（full.md / chunks.jsonl / images/）
-    ├── vector_store/                # Chroma 向量库（chroma/ + embedding_fingerprint.json）
-    ├── web_cache/                   # 网页搜索缓存（pages/search/pipeline/images/runs）
-    ├── crawled/                     # 爬虫输出（按站点分目录的 JSONL）
+└── data/                            # 本地数据目录（已在 .gitignore 中忽略，不随 Git 提交）
+    ├── fish/                        # [手动准备] 养鱼原始书籍（PDF/EPUB）
+    ├── flower/                      # [手动准备] 养花原始书籍（PDF/EPUB）
+    ├── processed/                   # [脚本生成] 书籍处理产物（full.md / chunks.jsonl / images/）
+    ├── processed_videos/            # [脚本生成] 视频分段产物（segments.jsonl / keyframes/）
+    ├── vector_store/                # [脚本生成] Chroma 向量库（chroma/ + embedding_fingerprint.json）
+    ├── web_cache/                   # [运行生成] 网页搜索缓存（pages/search/pipeline/images/runs）
+    ├── crawled/                     # [爬虫生成] 爬虫输出（按站点分目录的 JSONL）
     └── 文件处理.md                   # 书籍处理报告
 ```
 
