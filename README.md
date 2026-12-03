@@ -172,8 +172,9 @@ CUDA_VISIBLE_DEVICES=9 swift deploy \
 | **检索同义词表**（随库自带） | 可按需增删病名/药名/俗称（支持热加载） | `src/retrieval_synonyms.json` | 被 `src/rag_retriever.py` 读取（可用 `RETRIEVAL_SYNONYMS_PATH` 覆盖） |
 | **联网搜索缓存**（自动生成） | 无需手动准备 | `data/web_cache/` | `web_deep_search` / `web_search_pipeline.py` 运行时自动写入 |
 
-> **最简初始化顺序**：将 PDF/EPUB 放入 `data/fish/` 与 `data/flower/` → 启动 `8002` Embedding 服务 → 执行 `python script/process_books.py` → 执行 `python script/build_vector_store.py` → 启动 `8001`/`8000` 模型并运行 `main.py` 或 `script/gradio_app.py`。如果没先建库直接运行 main.py 会怎样：
-程序不会报错崩溃，但知识库检索工具会返回提示“向量库目录不存在，请先运行 script/build_vector_store.py 完成建库灌库”，随后 Agent 会自动降级为仅靠联网搜索或通用常识回答，无法引用本地书籍资料。
+> **最简初始化顺序**：将 PDF/EPUB 放入 `data/fish/` 与 `data/flower/` → 启动 `8002` Embedding 服务 → 执行 `python script/process_books.py` → 执行 `python script/build_vector_store.py` → 启动 `8001`/`8000` 模型并运行 `main.py` 或 `script/gradio_app.py`。
+>
+> **未建库直接运行 `main.py` 会怎样**：程序不会报错崩溃，但知识库检索工具会返回“向量库目录不存在，请先运行 `script/build_vector_store.py` 完成建库灌库”，随后 Agent 会自动降级为仅靠联网搜索或通用常识回答，无法引用本地书籍资料。
 
 ---
 
@@ -395,7 +396,7 @@ result = run_pipeline(
 observation = format_for_agent(result)
 ```
 
-`main.py` 的智能体已经通过 `src/agent_tools.py` 中的 `web_deep_search(query, max_pages)` 工具自动使用该流水线（已注册在 `ALL_TOOLS` 中），无需额外接线。
+`main.py` 的智能体已经通过 `src/agent_tools.py` 中的 `web_deep_search(query, max_pages)` 工具自动使用该流水线（已注册在 `ALL_TOOLS` 中，并已默认传入基于 `vlm_describe_image` 的 `image_describer` 钩子），无需额外接线。
 
 ### 3.4 向量库灌库：`script/build_vector_store.py`（方案 4.1）
 
@@ -553,9 +554,9 @@ http://127.0.0.1:7861
 | 默认对话模型 | `Qwen3-VL-4B-Instruct`（8001，主，工具调用更稳），`Qwen3-VL-2B-Instruct`（8000）自动兜底；图片描述同样默认走 4B，可用 `VLM_DESCRIBE_MODEL` / `VLM_DESCRIBE_BASE_URL` 覆盖 |
 | 来源展示 | 侧边栏列出本次直接检索到的来源（《书名》·章节·页码），回答中的关键论断也标注引用 |
 
-界面背后的检索逻辑封装在 `src/rag_retriever.py`：`RAGRetriever` 直接读取 Chroma 的 `text_chunks` / `images` collection，提供 `search_text` 与 `search_images_by_text`；`rag_search_text` 会自动按相关度分档（`TEXT_STRONG_SCORE=0.75`）并提示覆盖情况。向量库未就绪时界面仍可启动，工具返回友好提示。BM25 混合检索与 Rerank 属于方案 4.2 后续工作，已在 `hybrid_search_text` 预留入口。
+界面背后的检索逻辑封装在 `src/rag_retriever.py`：`RAGRetriever` 读取 Chroma 的 `text_chunks` / `images` / `video_segments` collection，提供 `hybrid_search_text`（查询改写 + 向量检索 + `jieba`/BM25 + RRF 融合 + 精排）、`search_images_by_text` 与 `search_video`；`is_confident_coverage` 与 `pack_evidence_hits` 负责动态覆盖度判定与上下文截断。向量库未就绪时界面仍可启动，工具返回友好提示。
 
-> 说明：网页界面当前采用「确定性先检索 + 按覆盖情况路由」：覆盖 → 单次直接生成；未覆盖且允许联网 → `ReActAgent`（web 工具 + 3 次搜索预算，见 `script/gradio_app.py` 的 `get_agent`/`_direct_answer`）。命令行 `main.py` 使用的是新版 Agent 编排层 `CareAgent`（意图路由 / 领域工具裁剪 / 高风险安全提示 / 会话滚动摘要），这些能力暂未接入网页界面。
+> 说明：命令行 `main.py`（`CLI_ENTRY` + `ReActStrategy`）与网页界面 `script/gradio_app.py`（`GRADIO_ENTRY` + `DeterministicRAGStrategy`）现已统一接入 `src/orchestrator/AgentRuntime` 编排层，共用 `IntentRouter` 领域意图路由、入口工具权限隔离、高风险安全提示与核心回答规范。网页界面在保留“确定性先检索（有图时先 VLM 识图再用描述检索文本）→ 按覆盖度直答/联网/谨慎作答 → 图鉴内嵌”流程的同时，按浏览器 `session_hash` 隔离会话并注入多轮对话上下文。
 
 ### 3.6 爬虫工程：`crawler/`（方案 3.2.2）
 
