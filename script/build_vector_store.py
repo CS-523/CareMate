@@ -33,6 +33,16 @@ from src import vector_store as vs
 
 TEXT_ENCODE_BATCH = 1000   # 文本分批编码+落库
 DEFAULT_PROCESSED_DIR = REPO_ROOT / "data" / "processed"
+DEFAULT_CRAWLED_DIR = REPO_ROOT / "data" / "crawled"
+DEFAULT_VIDEOS_DIR = REPO_ROOT / "data" / "processed_videos"
+
+_SITE_DEFAULT_DOMAIN = {
+    "cta": "fish",
+    "discuz_fish": "fish",
+    "iyanghua": "flower",
+    "mlcscs": "flower",
+    "znds": "flower",
+}
 
 
 # --------------------------------------------------------------------------- #
@@ -208,67 +218,293 @@ def ingest_images(
 
 
 # --------------------------------------------------------------------------- #
+# 爬虫数据与视频分段增量灌库
+# --------------------------------------------------------------------------- #
+
+def _split_crawled_text(text: str, max_chars: int = 600, overlap: int = 80) -> List[str]:
+    text = (text or "").strip()
+    if not text:
+        return []
+    if len(text) <= max_chars:
+        return [text]
+    chunks: List[str] = []
+    start = 0
+    step = max(1, max_chars - overlap)
+    while start < len(text):
+        part = text[start : start + max_chars].strip()
+        if part:
+            chunks.append(part)
+        if start + max_chars >= len(text):
+            break
+        start += step
+    return chunks
+
+
+def collect_crawled_chunks(
+    crawled_dir: Path, domain: Optional[str] = None
+) -> List[Dict[str, Any]]:
+    """读取 data/crawled/<site>/*.jsonl 并转为与 text_chunks 对齐的块列表。"""
+    if not crawled_dir.exists():
+        return []
+    chunks: List[Dict[str, Any]] = []
+    seen_ids = set()
+    for jsonl_path in sorted(crawled_dir.rglob("*.jsonl")):
+        site = jsonl_path.parent.name
+        with jsonl_path.open(encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    item = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                item_domain = (
+                    item.get("domain")
+                    or _SITE_DEFAULT_DOMAIN.get(site, "")
+                )
+                if domain and item_domain != domain:
+                    continue
+                title = (item.get("title") or "").strip()
+                content = (item.get("content") or "").strip()
+                replies = item.get("replies") or []
+                reply_lines = [
+                    f"[回复] {r.get('content', '').strip()}"
+                    for r in replies[:5]
+                    if (r.get("content") or "").strip()
+                ]
+                full_parts = [p for p in (title, content, "\n".join(reply_lines)) if p]
+                full_text = "\n".join(full_parts).strip()
+                if len(full_text) < 40:
+                    continue
+                url = (item.get("url") or "").strip()
+                base_key = url or f"{site}:{title}:{full_text[:60]}"
+                for idx, part in enumerate(_split_crawled_text(full_text)):
+                    cid = "crawl_" + hashlib.sha1(f"{base_key}#{idx}".encode("utf-8")).hexdigest()[:20]
+                    if cid in seen_ids:
+                        continue
+                    seen_ids.add(cid)
+                    try:
+                        rel_source = str(jsonl_path.relative_to(REPO_ROOT))
+                    except ValueError:
+                        rel_source = str(jsonl_path)
+                    chunks.append({
+                        "chunk_id": cid,
+                        "text": part,
+                        "source": rel_source,
+                        "source_type": "web",
+                        "parse_backend": f"scrapy-{site}",
+                        "domain": item_domain,
+                        "book": f"社区经验·{site}",
+                        "chapter_path": [title] if title else [site],
+                        "pages": [],
+                        "char_count": len(part),
+                        "token_est": len(part),
+                        "url": url,
+                        "post_type": item.get("post_type", ""),
+                        "quality_score": item.get("quality_score"),
+                    })
+    return chunks
+
+
+def ingest_crawled(
+    crawled_dir: Path,
+    domain: Optional[str],
+    embedder: RemoteTextEmbedder,
+    client,
+) -> Dict[str, int]:
+    """增量将 data/crawled/ 清洗数据编码写入 text_chunks（已存在 id 跳过）。"""
+    pending = collect_crawled_chunks(crawled_dir, domain)
+    print(f"[爬虫] 发现候选块 {len(pending)} 条（目录：{crawled_dir}）")
+    if not pending:
+        return {"upserted": 0, "skipped_existing": 0}
+
+    collection = vs.get_collection(client, vs.TEXT_SPEC)
+    # 增量去重：跳过已入库的 chunk_id
+    new_chunks: List[Dict[str, Any]] = []
+    for start in range(0, len(pending), 500):
+        batch = pending[start : start + 500]
+        existing = set((collection.get(ids=[c["chunk_id"] for c in batch]) or {}).get("ids") or [])
+        for c in batch:
+            if c["chunk_id"] not in existing:
+                new_chunks.append(c)
+
+    skipped_existing = len(pending) - len(new_chunks)
+    if not new_chunks:
+        print(f"[爬虫] 全部 {skipped_existing} 条均已入库，跳过")
+        return {"upserted": 0, "skipped_existing": skipped_existing, "total_in_collection": collection.count()}
+
+    embedder.health_check()
+    for start in range(0, len(new_chunks), TEXT_ENCODE_BATCH):
+        batch = new_chunks[start : start + TEXT_ENCODE_BATCH]
+        texts = [c["text"] for c in batch]
+        print(f"[爬虫] 编码 {start + 1}~{start + len(batch)} / {len(new_chunks)}")
+        vectors = embedder.encode(texts)
+        ids = [c["chunk_id"] for c in batch]
+        metadatas = [vs.clean_text_metadata(c) for c in batch]
+        vs.upsert_batched(collection, ids, vectors, metadatas, documents=texts)
+
+    print(f"[爬虫] 完成，新增 {len(new_chunks)} 块，跳过已存在 {skipped_existing} 块，总计 {collection.count()} 块")
+    return {
+        "upserted": len(new_chunks),
+        "skipped_existing": skipped_existing,
+        "total_in_collection": collection.count(),
+    }
+
+
+def ingest_videos(
+    videos_dir: Path,
+    domain: Optional[str],
+    embedder: RemoteTextEmbedder,
+    client,
+) -> Dict[str, int]:
+    """增量将 data/processed_videos/*/segments.jsonl 编码写入 video_segments。"""
+    if not videos_dir.exists():
+        print(f"[视频] 目录不存在：{videos_dir}，跳过")
+        return {"upserted": 0, "skipped_existing": 0}
+
+    pending: List[Dict[str, Any]] = []
+    seen_ids = set()
+    for seg_path in sorted(videos_dir.rglob("segments.jsonl")):
+        with seg_path.open(encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    seg = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if domain and seg.get("domain") != domain:
+                    continue
+                text = (seg.get("text") or "").strip()
+                seg_id = seg.get("segment_id") or ""
+                if not text or not seg_id or seg_id in seen_ids:
+                    continue
+                seen_ids.add(seg_id)
+                pending.append(seg)
+
+    print(f"[视频] 发现候选分段 {len(pending)} 条")
+    if not pending:
+        return {"upserted": 0, "skipped_existing": 0}
+
+    collection = vs.get_collection(client, vs.VIDEO_SPEC)
+    new_segs: List[Dict[str, Any]] = []
+    for start in range(0, len(pending), 500):
+        batch = pending[start : start + 500]
+        existing = set((collection.get(ids=[s["segment_id"] for s in batch]) or {}).get("ids") or [])
+        for s in batch:
+            if s["segment_id"] not in existing:
+                new_segs.append(s)
+
+    skipped_existing = len(pending) - len(new_segs)
+    if not new_segs:
+        print(f"[视频] 全部 {skipped_existing} 条均已入库，跳过")
+        return {"upserted": 0, "skipped_existing": skipped_existing, "total_in_collection": collection.count()}
+
+    embedder.health_check()
+    for start in range(0, len(new_segs), TEXT_ENCODE_BATCH):
+        batch = new_segs[start : start + TEXT_ENCODE_BATCH]
+        texts = [s["text"] for s in batch]
+        vectors = embedder.encode(texts)
+        ids = [s["segment_id"] for s in batch]
+        metadatas = [vs.clean_video_metadata(s) for s in batch]
+        vs.upsert_batched(collection, ids, vectors, metadatas, documents=texts)
+
+    print(f"[视频] 完成，新增 {len(new_segs)} 条，跳过已存在 {skipped_existing} 条，总计 {collection.count()} 条")
+    return {
+        "upserted": len(new_segs),
+        "skipped_existing": skipped_existing,
+        "total_in_collection": collection.count(),
+    }
+
+
+# --------------------------------------------------------------------------- #
 # 编排
 # --------------------------------------------------------------------------- #
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="4.1 向量库灌库（data/processed → Chroma）")
+    parser = argparse.ArgumentParser(description="4.1 向量库灌库（书籍 / 爬虫 / 视频 → Chroma）")
     parser.add_argument("--processed-dir", type=Path, default=DEFAULT_PROCESSED_DIR)
+    parser.add_argument("--crawled-dir", type=Path, default=DEFAULT_CRAWLED_DIR)
+    parser.add_argument("--videos-dir", type=Path, default=DEFAULT_VIDEOS_DIR)
     parser.add_argument("--domain", choices=["fish", "flower"], default=None)
     parser.add_argument("--rebuild", action="store_true", help="删除旧库全部重建")
     parser.add_argument("--text-only", action="store_true")
     parser.add_argument("--images-only", action="store_true")
+    parser.add_argument("--include-crawled", action="store_true", help="同时增量灌入 data/crawled 数据")
+    parser.add_argument("--crawled-only", action="store_true", help="仅增量灌入 data/crawled 数据")
+    parser.add_argument("--include-videos", action="store_true", help="同时增量灌入 data/processed_videos 分段")
+    parser.add_argument("--videos-only", action="store_true", help="仅增量灌入 data/processed_videos 分段")
     parser.add_argument("--embedding-url", default="http://localhost:8002/v1")
     parser.add_argument("--model", default="Qwen3-Embedding-0.6B", help="文本 embedding 服务的模型名")
     parser.add_argument("--image-model", default="AI-ModelScope/chinese-clip-vit-large-patch14")
     parser.add_argument("--concurrency", type=int, default=16)
     args = parser.parse_args()
 
-    if not args.processed_dir.exists():
-        print(f"处理数据目录不存在：{args.processed_dir}；请先运行 script/process_books.py")
-        return 1
-
     started = time.monotonic()
     if args.rebuild:
         print("删除旧库（--rebuild）")
         vs.reset_store()
 
-    books = load_book_dirs(args.processed_dir, args.domain)
-    if not books:
-        print("没有找到包含 chunks.jsonl 的书籍目录")
-        return 1
-    print(f"书籍目录 {len(books)} 个：" + "、".join(b for b, _ in books))
+    only_extra = args.crawled_only or args.videos_only
+    do_books_text = (not only_extra) and (not args.images_only)
+    do_books_images = (not only_extra) and (not args.text_only)
+    do_crawled = args.crawled_only or args.include_crawled
+    do_videos = args.videos_only or args.include_videos
 
-    do_text = not args.images_only
-    do_images = not args.text_only
+    books: List[Tuple[str, Path]] = []
+    if do_books_text or do_books_images:
+        if not args.processed_dir.exists():
+            print(f"处理数据目录不存在：{args.processed_dir}；请先运行 script/process_books.py")
+            return 1
+        books = load_book_dirs(args.processed_dir, args.domain)
+        if not books:
+            print("没有找到包含 chunks.jsonl 的书籍目录")
+            return 1
+        print(f"书籍目录 {len(books)} 个：" + "、".join(b for b, _ in books))
 
     text_dim = vs.TEXT_SPEC.dim
     image_dim = vs.IMAGE_SPEC.dim
-    image_embedder = None
-
     client = vs.get_client()
     summary: Dict[str, Any] = {}
+    text_embedder: Optional[RemoteTextEmbedder] = None
 
-    if do_text:
-        text_embedder = RemoteTextEmbedder(
-            base_url=args.embedding_url,
-            model=args.model,
-            concurrency=args.concurrency,
-        )
-        summary["text"] = ingest_text(books, args.domain, text_embedder, client)
-        text_dim = text_embedder.dim
+    def _get_text_embedder() -> RemoteTextEmbedder:
+        nonlocal text_embedder
+        if text_embedder is None:
+            text_embedder = RemoteTextEmbedder(
+                base_url=args.embedding_url,
+                model=args.model,
+                concurrency=args.concurrency,
+            )
+        return text_embedder
 
-    if do_images:
+    if do_books_text:
+        emb = _get_text_embedder()
+        summary["text"] = ingest_text(books, args.domain, emb, client)
+        text_dim = emb.dim
+
+    if do_crawled:
+        emb = _get_text_embedder()
+        summary["crawled"] = ingest_crawled(args.crawled_dir, args.domain, emb, client)
+        text_dim = emb.dim
+
+    if do_videos:
+        emb = _get_text_embedder()
+        summary["videos"] = ingest_videos(args.videos_dir, args.domain, emb, client)
+        text_dim = emb.dim
+
+    if do_books_images:
         image_embedder = LocalImageEmbedder(model_id=args.image_model)
         summary["images"] = ingest_images(books, args.domain, image_embedder, client)
         image_dim = image_embedder.dim
 
-    # 指纹：增量校验，只核对本次实际灌库的侧
     partial: Dict[str, Any] = {"embedding_url": args.embedding_url}
-    if do_text:
+    if do_books_text or do_crawled or do_videos:
         partial["text_model"] = args.model
         partial["text_dim"] = text_dim
-    if do_images:
+    if do_books_images:
         partial["image_model"] = args.image_model
         partial["image_dim"] = image_dim
     vs.verify_fingerprint(partial)

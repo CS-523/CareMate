@@ -1407,6 +1407,15 @@ def main() -> int:
     if args.url:
         item = SearchItem(title="", url=args.url, provider="direct")
         started = time.monotonic()
+        describer = None
+        if not args.no_images:
+            def describer(path: str) -> str:
+                try:
+                    from src.orchestrator.vision import vlm_describe_image
+                    return (vlm_describe_image(path) or "").strip()
+                except Exception:  # noqa: BLE001
+                    return ""
+
         crawler = PoliteCrawler(concurrency=1)
         doc = process_page(
             item,
@@ -1415,6 +1424,7 @@ def main() -> int:
             cache=make_cache(not args.no_cache),
             image_dir=args.cache_dir / "images",
             process_images=not args.no_images,
+            image_describer=describer,
         )
         result = PipelineResult(
             query=args.query or args.url,
@@ -1427,6 +1437,15 @@ def main() -> int:
             elapsed_seconds=round(time.monotonic() - started, 2),
         )
     else:
+        describer = None
+        if not args.no_images:
+            def describer(path: str) -> str:
+                try:
+                    from src.orchestrator.vision import vlm_describe_image
+                    return (vlm_describe_image(path) or "").strip()
+                except Exception:  # noqa: BLE001
+                    return ""
+
         result = run_pipeline(
             args.query,
             max_candidates=args.max_candidates,
@@ -1434,6 +1453,7 @@ def main() -> int:
             concurrency=args.concurrency,
             use_cache=not args.no_cache,
             process_images=not args.no_images,
+            image_describer=describer,
             prefer_tavily=args.prefer_tavily,
             cache_dir=args.cache_dir,
         )

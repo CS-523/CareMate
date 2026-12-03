@@ -497,6 +497,16 @@ def plant_care_guide(plant: str) -> str:
 # --------------------------------------------------------------------------- #
 
 
+def _web_image_describer(image_path: str) -> str:
+    """为网页抓取的正文配图生成 VLM 描述；VLM 不可用时静默降级返回空串。"""
+    try:
+        from src.orchestrator.vision import vlm_describe_image
+
+        return (vlm_describe_image(image_path) or "").strip()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def web_deep_search(query: str, max_pages: int = 5) -> str:
     """联网深度搜索并抓取网页全文：自动完成搜索→初筛→并发抓取→广告/相关性/质量/去重/安全过滤→分块打分。
 
@@ -516,7 +526,11 @@ def web_deep_search(query: str, max_pages: int = 5) -> str:
         from script.web_search_pipeline import format_for_agent, run_pipeline
         # 依赖（trafilatura/ddgs）可能在 run_pipeline 执行内部才被导入，
         # 执行期缺包也要给模型友好提示，而不是暴露原始异常让它误判为可自行安装
-        result = run_pipeline(query, max_pages=max(3, min(int(max_pages), 8)))
+        result = run_pipeline(
+            query,
+            max_pages=max(3, min(int(max_pages), 8)),
+            image_describer=_web_image_describer,
+        )
     except ImportError as exc:
         return (
             "网页深度搜索依赖未安装，请在 swift 环境执行：\n"

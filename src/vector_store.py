@@ -76,6 +76,25 @@ IMAGE_SPEC = CollectionSpec(
     ],
 )
 
+VIDEO_SPEC = CollectionSpec(
+    name=VIDEO_COLLECTION,
+    dim=1024,
+    description="教学视频分段（字幕/摘要+关键帧+时间戳）",
+    metadata_fields=[
+        "source",
+        "source_type",   # video
+        "domain",        # fish / flower
+        "title",
+        "bvid",
+        "url",           # 带 ?t= 秒数的时间戳直达链接
+        "start_sec",
+        "end_sec",
+        "timestamp",     # MM:SS-MM:SS
+        "keyframe_path",
+        "uploader",
+    ],
+)
+
 
 # --------------------------------------------------------------------------- #
 # 模型指纹
@@ -238,7 +257,15 @@ def clean_text_metadata(chunk: Dict[str, Any]) -> Dict[str, Any]:
             image_refs.append(Path(ref).name)
 
     pages = chunk.get("pages") or []
+    if isinstance(pages, (list, tuple)):
+        pages_str = ",".join(map(str, pages))
+    else:
+        pages_str = str(pages)
     chapter_path = chunk.get("chapter_path") or []
+    if isinstance(chapter_path, (list, tuple)):
+        chapter_str = " > ".join(map(str, chapter_path))
+    else:
+        chapter_str = str(chapter_path)
 
     metadata = {
         "source": chunk.get("source", ""),
@@ -246,11 +273,34 @@ def clean_text_metadata(chunk: Dict[str, Any]) -> Dict[str, Any]:
         "parse_backend": chunk.get("parse_backend", ""),
         "domain": chunk.get("domain", ""),
         "book": chunk.get("book", ""),
-        "chapter_path": " > ".join(map(str, chapter_path)) if chapter_path else "",
-        "pages": ",".join(map(str, pages)) if pages else "",
+        "chapter_path": chapter_str,
+        "pages": pages_str,
         "char_count": int(chunk.get("char_count", 0) or 0),
         "token_est": int(chunk.get("token_est", 0) or 0),
         "image_refs": ";".join(image_refs[:MAX_IMAGE_REFS]),
+    }
+    if chunk.get("url"):
+        metadata["url"] = str(chunk["url"])
+    if chunk.get("post_type"):
+        metadata["post_type"] = str(chunk["post_type"])
+    if chunk.get("quality_score") is not None:
+        metadata["quality_score"] = float(chunk["quality_score"])
+    return _sanitize_values(metadata)
+
+
+def clean_video_metadata(seg: Dict[str, Any]) -> Dict[str, Any]:
+    metadata = {
+        "source": seg.get("source", ""),
+        "source_type": "video",
+        "domain": seg.get("domain", ""),
+        "title": seg.get("title", ""),
+        "bvid": seg.get("bvid", ""),
+        "url": seg.get("url", ""),
+        "start_sec": int(seg.get("start_sec", 0) or 0),
+        "end_sec": int(seg.get("end_sec", 0) or 0),
+        "timestamp": seg.get("timestamp", ""),
+        "keyframe_path": seg.get("keyframe_path", ""),
+        "uploader": seg.get("uploader", ""),
     }
     return _sanitize_values(metadata)
 

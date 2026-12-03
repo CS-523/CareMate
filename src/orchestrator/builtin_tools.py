@@ -81,14 +81,18 @@ def search_video(query: str, domain: str = "") -> str:
     """检索养护教学视频片段（字幕+关键帧+时间戳）。
 
     参数 query 为要检索的问题；领域按当前对话自动限定。
-    视频知识库正在建设中（数据流水线尚未产出 video_segments），
-    当前可先用 web_deep_search 联网检索视频或图文教程代替。
+    返回匹配视频分段的时间戳、标题、直达链接与字幕摘要；
+    若视频库尚未入库对应内容，可改用 web_deep_search 联网检索。
     """
-    return (
-        "视频知识库正在建设中，暂时无法检索视频片段。"
-        "请改用 web_deep_search 联网检索相关图文/视频教程；"
-        "若已从 search_text 查到书籍资料，应优先引用书籍结论。"
-    )
+    from src.rag_retriever import rag_search_video
+
+    tags = [domain] if domain else _context_search_domains()
+    if not tags:
+        return rag_search_video(query)
+    blocks = []
+    for tag in tags:
+        blocks.append(f"【视频库·{tag} 领域】\n" + rag_search_video(query, domain=tag))
+    return "\n\n".join(blocks)
 
 
 # --------------------------------------------------------------------------- #

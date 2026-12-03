@@ -15,6 +15,8 @@ from ..rag_retriever import (
     RAGRetriever,
     TEXT_STRONG_SCORE,
     VectorStoreUnavailable,
+    is_confident_coverage,
+    pack_evidence_hits,
 )
 
 # 每条回答最多内嵌几张图鉴；Chinese-CLIP 余弦分下限，低于视为噪声不展示
@@ -59,24 +61,26 @@ def gather_text_evidence(
     citations: List[str] = []
     retriever = RAGRetriever.shared()
     try:
-        hits = retriever.search_text(question, k=4, domain=domain)
+        search_fn = getattr(retriever, "hybrid_search_text", None) or retriever.search_text
+        hits = search_fn(question, k=4, domain=domain)
     except VectorStoreUnavailable as exc:
         return (f"【知识库暂不可用：{exc}】", citations, False)
     if not hits:
         return "【知识库中未检索到相关内容】", citations, False
 
     top = hits[0].score
-    covered = top >= TEXT_STRONG_SCORE
+    covered = is_confident_coverage(hits, question)
     if covered:
         head = (f"【知识库检索结果】已高置信命中（最高相关度 {top:.2f}，"
                 f"阈值 {TEXT_STRONG_SCORE:.2f}）：")
-        shown = [h for h in hits if h.score >= TEXT_STRONG_SCORE] or hits[:3]
+        candidates = [h for h in hits if h.score >= TEXT_STRONG_SCORE] or hits[:3]
+        shown = pack_evidence_hits(candidates, max_chars=2400)
     else:
         head = (f"【知识库检索结果】未高置信命中（最高相关度仅 {top:.2f}，"
                 f"阈值 {TEXT_STRONG_SCORE:.2f}），知识库可能未覆盖该问题。"
                 "请判断下列片段是否真正回答了问题：只是别的物种/疾病或泛泛沾边时，"
                 "请联网搜索，不要直接据此下结论。")
-        shown = hits[:3]
+        shown = pack_evidence_hits(hits[:3], max_chars=1800)
 
     blocks = [head]
     for i, hit in enumerate(shown, 1):
