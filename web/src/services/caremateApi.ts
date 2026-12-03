@@ -1,0 +1,458 @@
+import {
+  BackendHealthStatus,
+  BilibiliSessionCredentials,
+  CareDomain,
+  CareMateSettings,
+  DisplayImageItem,
+  ExternalMediaCard,
+  KnowledgeRecord,
+  VideoSubtitleSegment,
+} from '../types/caremate';
+
+export function isSafeHttpUrl(url?: string): boolean {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+export function normalizeBaseUrl(url: string): string {
+  return url.trim().replace(/\/+$/, '');
+}
+
+export function assembleBiliCookieHeader(creds: BilibiliSessionCredentials): string {
+  if (creds.rawCookie.trim()) {
+    return creds.rawCookie.replace(/[\r\n]/g, '').trim();
+  }
+  const parts: string[] = [];
+  if (creds.sessdata.trim()) parts.push(`SESSDATA=${creds.sessdata.trim()}`);
+  if (creds.biliJct.trim()) parts.push(`bili_jct=${creds.biliJct.trim()}`);
+  if (creds.dedeUserId.trim()) parts.push(`DedeUserID=${creds.dedeUserId.trim()}`);
+  return parts.join('; ');
+}
+
+export function hasBiliCredentials(creds: BilibiliSessionCredentials): boolean {
+  return Boolean(assembleBiliCookieHeader(creds));
+}
+
+/**
+ * Resolves the active FastAPI base URL:
+ * - Returns '' (same-origin relative path) when hosted directly inside FastAPI (web/dist).
+ * - Returns normalized external URL when user enabled useFastapiBackend in Settings.
+ * - Returns null when running in preview mode.
+ */
+function resolveFastapiBase(
+  settings: CareMateSettings,
+  sameOriginFastapi?: boolean,
+): string | null {
+  if (sameOriginFastapi) return '';
+  if (settings.useFastapiBackend && isSafeHttpUrl(settings.fastapiUrl)) {
+    return normalizeBaseUrl(settings.fastapiUrl);
+  }
+  return null;
+}
+
+export async function checkBackendHealth(
+  settings: CareMateSettings,
+  localKb: KnowledgeRecord[],
+): Promise<BackendHealthStatus> {
+  const localStats = {
+    textChunks: localKb.filter((i) => i.collection === 'text_chunks').length,
+    images: localKb.filter((i) => i.collection === 'images').length,
+    videoSegments: localKb.filter((i) => i.collection === 'video_segments').length,
+    crawledNotes: localKb.filter((i) => i.collection === 'crawled_notes').length,
+  };
+
+  // 1) Auto-detect if this built web/dist is being served directly by script/fastapi_server.py
+  try {
+    const sameResp = await fetch('/api/health', { signal: AbortSignal.timeout(3000) });
+    if (sameResp.ok) {
+      const data = (await sameResp.json()) as {
+        mode?: string;
+        stats?: BackendHealthStatus['stats'];
+        gradioMounted?: boolean;
+      };
+      if (data.mode === 'fastapi') {
+        return {
+          mode: 'fastapi',
+          connected: true,
+          sameOriginFastapi: true,
+          checkedAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+          message: '已自动接入同源 CareMate FastAPI 后端（单端口直连本地小模型与 Chroma）',
+          stats: data.stats || localStats,
+          gradioMounted: Boolean(data.gradioMounted),
+        };
+      }
+    }
+  } catch {
+    // ignore and check external FastAPI if configured
+  }
+
+  // 2) Check externally configured FastAPI URL
+  if (settings.useFastapiBackend && isSafeHttpUrl(settings.fastapiUrl)) {
+    const base = normalizeBaseUrl(settings.fastapiUrl);
+    try {
+      const resp = await fetch(`${base}/api/health`, {
+        signal: AbortSignal.timeout(5000),
+      });
+      if (resp.ok) {
+        const data = (await resp.json()) as {
+          stats?: BackendHealthStatus['stats'];
+          gradioMounted?: boolean;
+        };
+        return {
+          mode: 'fastapi',
+          connected: true,
+          sameOriginFastapi: false,
+          checkedAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+          message: `已连接本地 CareMate FastAPI 后端（${base}）`,
+          stats: data.stats || localStats,
+          gradioMounted: Boolean(data.gradioMounted),
+        };
+      }
+      return {
+        mode: 'fastapi',
+        connected: false,
+        sameOriginFastapi: false,
+        checkedAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+        message: `FastAPI 返回 HTTP ${resp.status}，请检查后端服务状态`,
+        stats: localStats,
+      };
+    } catch {
+      return {
+        mode: 'fastapi',
+        connected: false,
+        sameOriginFastapi: false,
+        checkedAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+        message: `无法连接 ${base}（请确认已运行 fastapi_server.py 或切换至内置预览模式）`,
+        stats: localStats,
+      };
+    }
+  }
+
+  return {
+    mode: 'preview',
+    connected: true,
+    sameOriginFastapi: false,
+    checkedAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+    message: '内置预览与 B站/贴吧实时检索代理运行中',
+    stats: localStats,
+  };
+}
+
+export async function fetchFastapiKbItems(
+  settings: CareMateSettings,
+  sameOriginFastapi?: boolean,
+): Promise<KnowledgeRecord[] | null> {
+  const base = resolveFastapiBase(settings, sameOriginFastapi);
+  if (base === null) return null;
+  try {
+    const resp = await fetch(`${base}/api/kb/items?limit=90`, {
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as { items?: KnowledgeRecord[] };
+    if (Array.isArray(data.items) && data.items.length > 0) {
+      return data.items;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function syncSettingsToFastapi(
+  settings: CareMateSettings,
+  sameOriginFastapi?: boolean,
+): Promise<{ synced: boolean; message: string }> {
+  const base = resolveFastapiBase(settings, sameOriginFastapi);
+  if (base === null) {
+    return { synced: false, message: '配置已保存至本地工作台（当前为预览模式）。' };
+  }
+  try {
+    const resp = await fetch(`${base}/api/settings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        llmModel: settings.llmModel,
+        embeddingEndpoint: settings.embeddingEndpoint,
+        embeddingModel: settings.embeddingModel,
+        textStrongScore: settings.textStrongScore,
+        textWeakScore: settings.textWeakScore,
+        topK: settings.topK,
+        maxIterations: settings.maxIterations,
+        defaultChunkTokens: settings.defaultChunkTokens,
+        enableMineruOcr: settings.enableMineruOcr,
+      }),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (resp.ok) {
+      return { synced: true, message: '配置已保存并实时同步至您的 CareMate FastAPI 后端。' };
+    }
+    return {
+      synced: false,
+      message: `本地配置已保存，但同步至 FastAPI 失败（HTTP ${resp.status}）。`,
+    };
+  } catch {
+    return {
+      synced: false,
+      message: '本地配置已保存，当前无法触达 FastAPI 地址，将在连接恢复后生效。',
+    };
+  }
+}
+
+export async function searchBilibili(
+  keyword: string,
+  order: string,
+  domain: CareDomain,
+  creds: BilibiliSessionCredentials,
+): Promise<{
+  items: ExternalMediaCard[];
+  channel: string;
+  note?: string;
+}> {
+  const cookie = assembleBiliCookieHeader(creds);
+  const params = new URLSearchParams({ keyword, order, domain });
+  const resp = await fetch(`/api/bilibili/search?${params.toString()}`, {
+    headers: cookie ? { 'X-Bili-Cookie': cookie } : undefined,
+  });
+  if (!resp.ok) {
+    throw new Error(`B站检索请求失败 (HTTP ${resp.status})`);
+  }
+  return (await resp.json()) as {
+    items: ExternalMediaCard[];
+    channel: string;
+    note?: string;
+  };
+}
+
+export async function searchTieba(
+  keyword: string,
+  platform: 'all' | 'tieba' | 'forum',
+  domain: CareDomain,
+): Promise<{ items: ExternalMediaCard[] }> {
+  const params = new URLSearchParams({ keyword, platform, domain });
+  const resp = await fetch(`/api/tieba/search?${params.toString()}`);
+  if (!resp.ok) {
+    throw new Error(`贴吧与论坛检索失败 (HTTP ${resp.status})`);
+  }
+  return (await resp.json()) as { items: ExternalMediaCard[] };
+}
+
+export async function fetchBilibiliVideoDetails(
+  bvid: string,
+  windowSec: number,
+  creds: BilibiliSessionCredentials,
+): Promise<{
+  bvid: string;
+  title: string;
+  uploader: string;
+  desc: string;
+  durationLabel: string;
+  playCount: string;
+  url: string;
+  subtitleCount: number;
+  subtitleStatus: string;
+  segments: VideoSubtitleSegment[];
+}> {
+  const cookie = assembleBiliCookieHeader(creds);
+  const resp = await fetch(
+    `/api/bilibili/video/${encodeURIComponent(bvid)}?windowSec=${encodeURIComponent(String(windowSec))}`,
+    {
+      headers: cookie ? { 'X-Bili-Cookie': cookie } : undefined,
+    },
+  );
+  const data = await resp.json();
+  if (!resp.ok) {
+    throw new Error(data.error || data.detail || `拉取视频详情失败 (HTTP ${resp.status})`);
+  }
+  return data;
+}
+
+export async function verifyBilibiliCredentials(
+  creds: BilibiliSessionCredentials,
+): Promise<{ reachable: boolean; isLogin: boolean; uname?: string; message: string }> {
+  const cookie = assembleBiliCookieHeader(creds);
+  const resp = await fetch('/api/bilibili/verify', {
+    method: 'POST',
+    headers: cookie ? { 'X-Bili-Cookie': cookie } : undefined,
+  });
+  if (!resp.ok) {
+    throw new Error(`检测请求失败 (HTTP ${resp.status})`);
+  }
+  return await resp.json();
+}
+
+export async function ingestBilibiliToFastapi(
+  settings: CareMateSettings,
+  bvid: string,
+  domain: 'fish' | 'flower',
+  creds: BilibiliSessionCredentials,
+  sameOriginFastapi?: boolean,
+): Promise<{ ok: boolean; chunksCreated?: number; message?: string }> {
+  const base = resolveFastapiBase(settings, sameOriginFastapi);
+  if (base === null) {
+    return { ok: false, message: 'preview_mode' };
+  }
+  const cookie = assembleBiliCookieHeader(creds);
+  const resp = await fetch(`${base}/api/bilibili/ingest`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(cookie ? { 'X-Bili-Cookie': cookie } : {}),
+    },
+    body: JSON.stringify({
+      bvid,
+      domain,
+      window_sec: settings.enableVideoWindowSec,
+    }),
+  });
+  if (!resp.ok) {
+    const errText = await resp.text();
+    throw new Error(errText || `FastAPI 灌库失败 (HTTP ${resp.status})`);
+  }
+  return await resp.json();
+}
+
+export async function uploadBookToFastapi(
+  settings: CareMateSettings,
+  file: File,
+  domain: 'fish' | 'flower',
+  chunkTokens: number,
+  useOcr: boolean,
+  sameOriginFastapi?: boolean,
+): Promise<{ ok: boolean; message?: string }> {
+  const base = resolveFastapiBase(settings, sameOriginFastapi);
+  if (base === null) {
+    return { ok: false, message: 'preview_mode' };
+  }
+  const form = new FormData();
+  form.append('file', file);
+  form.append('domain', domain);
+  form.append('chunk_tokens', String(chunkTokens));
+  form.append('use_ocr', String(useOcr));
+
+  const resp = await fetch(`${base}/api/kb/upload-book`, {
+    method: 'POST',
+    body: form,
+  });
+  if (!resp.ok) {
+    throw new Error(`FastAPI 上传书籍失败 (HTTP ${resp.status})`);
+  }
+  return await resp.json();
+}
+
+export interface StreamCallbacks {
+  onStatus: (text: string, citations: string[]) => void;
+  onResult: (result: {
+    answer: string;
+    citations: string[];
+    displayImages: DisplayImageItem[];
+    safetyWarnings: string[];
+    routeMode?: 'direct_rag' | 'web_react' | 'cautious' | 'fastapi_live';
+    topScore?: number;
+  }) => void;
+  onError: (message: string) => void;
+}
+
+export async function streamCareMateChat(
+  params: {
+    text: string;
+    domain: CareDomain;
+    allowWeb: boolean;
+    imageBase64?: string;
+    historyText: string;
+    settings: CareMateSettings;
+    sameOriginFastapi?: boolean;
+    kbItems: KnowledgeRecord[];
+    creds: BilibiliSessionCredentials;
+    signal: AbortSignal;
+  },
+  callbacks: StreamCallbacks,
+): Promise<void> {
+  const fastapiBase = resolveFastapiBase(params.settings, params.sameOriginFastapi);
+  const useFastapi = fastapiBase !== null;
+  const endpoint = useFastapi ? `${fastapiBase}/api/chat/stream` : '/api/preview/chat/stream';
+
+  const cookie = assembleBiliCookieHeader(params.creds);
+  const payload = useFastapi
+    ? {
+        text: params.text,
+        session_id: 'caremate-web-session',
+        domain: params.domain,
+        allow_web: params.allowWeb,
+        history_text: params.historyText,
+        image_base64: params.imageBase64 || null,
+      }
+    : {
+        text: params.text,
+        domain: params.domain,
+        allowWeb: params.allowWeb,
+        hasImage: Boolean(params.imageBase64),
+        strongThreshold: params.settings.textStrongScore,
+        weakThreshold: params.settings.textWeakScore,
+        topK: params.settings.topK,
+        kbItems: params.kbItems.map((k) => ({
+          id: k.id,
+          collection: k.collection,
+          domain: k.domain,
+          title: k.title,
+          citation: k.citation,
+          content: k.content,
+          imageUrl: k.imageUrl,
+          url: k.url,
+          enabled: k.enabled,
+        })),
+      };
+
+  const resp = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(!useFastapi && cookie ? { 'X-Bili-Cookie': cookie } : {}),
+    },
+    body: JSON.stringify(payload),
+    signal: params.signal,
+  });
+
+  if (!resp.ok || !resp.body) {
+    throw new Error(
+      useFastapi
+        ? `无法从 CareMate FastAPI 获取响应 (HTTP ${resp.status})，请检查后端服务是否运行或切回内置预览模式。`
+        : `内置预览流式接口响应异常 (HTTP ${resp.status})`,
+    );
+  }
+
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const events = buffer.split('\n\n');
+    buffer = events.pop() || '';
+    for (const rawEvent of events) {
+      const line = rawEvent
+        .split('\n')
+        .find((l) => l.startsWith('data: '));
+      if (!line) continue;
+      try {
+        const parsed = JSON.parse(line.slice(6));
+        if (parsed.kind === 'status') {
+          callbacks.onStatus(parsed.text || '', parsed.citations || []);
+        } else if (parsed.kind === 'result' && parsed.result) {
+          callbacks.onResult(parsed.result);
+        } else if (parsed.kind === 'error') {
+          callbacks.onError(parsed.message || '推理处理异常');
+        }
+      } catch {
+        // ignore partial chunk
+      }
+    }
+  }
+}
