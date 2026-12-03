@@ -7,11 +7,13 @@
 
 | 入口 | 对应方案章节 | 作用 |
 | --- | --- | --- |
-| `main.py` | Agent 编排层 | 交互式 ReAct 智能体（命令行），自动调用搜索 / 读网页 / 天气 / 百科 / 花草养护等工具 |
-| `script/gradio_app.py` | 应用层 | Gradio 网页界面：多轮对话 + 图片上传诊断 + 知识库来源展示 |
+| `main.py` | Agent 编排层 | 命令行多轮对话入口（基于 `AgentRuntime` + `ReActStrategy`：意图路由、会话记忆、混合检索、联网兜底与安全提示） |
+| `script/gradio_app.py` | 应用层 | Gradio 网页界面（基于 `DeterministicRAGStrategy`：先图后文 VLM 识图诊断、图鉴内嵌、安全提示与来源引用） |
 | `script/process_books.py` | 3.2.1 | 批量处理养鱼养花书籍（PDF/EPUB），输出结构化分块与图鉴图片 |
-| `script/web_search_pipeline.py` | 3.2.4 | 网页在线搜索：多引擎搜索 → 并发全文抓取 → 多层过滤 → 分块打分 → 缓存沉淀 |
-| `script/build_vector_store.py` | 4.1 | 向量库灌库：文本（Qwen3-Embedding 远程服务）+ 图片（Chinese-CLIP 本地）写入 Chroma |
+| `script/process_videos.py` | 3.2.3 | B 站 CC 字幕 / 本地 SRT 视频分段流水线（可选 `ffmpeg` 抽帧 + VLM 描述），写入 `video_segments` |
+| `script/run_crawler_ingest.py` | 3.2.2 | 一键运行 Scrapy 爬虫并将 `data/crawled/` 增量去重灌入 `text_chunks` |
+| `script/web_search_pipeline.py` | 3.2.4 | 网页在线搜索：多引擎搜索 → 并发全文抓取 → 图片 VLM 描述 → 多层过滤 → 分块打分 → 缓存沉淀 |
+| `script/build_vector_store.py` | 4.1 | 向量库灌库：书籍文本/图片、爬虫增量数据、视频分段写入 Chroma |
 
 爬虫工程位于独立的 `crawler/` 目录（Scrapy），使用方式见 3.6 节。
 
@@ -22,49 +24,42 @@
 ```mermaid
 flowchart TD
     U[用户输入问题] --> ENTRY{使用哪个入口}
-    ENTRY -->|命令行| MAIN["main.py（ReAct Agent）"]
-    ENTRY -->|网页界面| GR["script/gradio_app.py<br/>多轮对话 · 图片上传"]
-    GR --> MAIN
+    ENTRY -->|命令行| MAIN["main.py<br/>AgentRuntime · ReActStrategy"]
+    ENTRY -->|网页界面| GR["script/gradio_app.py<br/>DeterministicRAGStrategy · 多轮对话/传图"]
+
+    MAIN --> RT["IntentRouter 领域路由<br/>fish / flower / general"]
+    GR --> RT
     GR --> UPIMG[上传病鱼/病花图片]
-
-    MAIN --> LLM["本地大模型服务<br/>swift deploy · localhost:8000/8001"]
-    LLM --> DECIDE{Thought：需要哪类工具}
-
-    DECIDE -->|知识库文本检索| RST[rag_search_text]
-    DECIDE -->|知识库以文搜图| RSI[rag_search_image]
-    DECIDE -->|要链接和摘要| WS[web_search]
-    DECIDE -->|要网页全文| WDS[web_deep_search]
-    DECIDE -->|读指定链接| RW[read_webpage]
-    DECIDE -->|花草养护| PC[plant_care_guide]
-    DECIDE -->|天气| GW[get_weather]
-    DECIDE -->|名词解释| LB[lookup_baike]
-
-    RST --> VS[("Chroma 向量库<br/>data/vector_store/chroma")]
-    RSI --> VS
     UPIMG --> VLM1[① VLM 识图生成描述]
-    VLM1 --> RST
-    VLM1 --> RSI
 
-    WDS --> PIPE["script/web_search_pipeline.py"]
-    WS --> ENG["搜索引擎：SearXNG / DuckDuckGo / 360 / Bing"]
-    PIPE --> ENG
+    RT --> LLM["本地大模型服务（主备切换）<br/>8001 4B-Instruct → 8000 2B-Instruct"]
+    VLM1 --> HYB["混合检索 hybrid_search_text<br/>查询改写 + 向量 + BM25 + RRF + 精排"]
+    LLM --> DECIDE{策略与工具调用}
+
+    DECIDE -->|知识库文本| HYB
+    DECIDE -->|知识库图片| RSI[search_image · Chinese-CLIP]
+    DECIDE -->|教学视频| RSV[search_video · video_segments]
+    DECIDE -->|要网页全文| WDS[web_deep_search]
+    DECIDE -->|摘要/网页/天气/百科| GEN[web_search / read_webpage / get_weather / lookup_baike]
+
+    HYB --> VS[("Chroma 向量库<br/>text_chunks · images · video_segments")]
+    RSI --> VS
+    RSV --> VS
+
+    WDS --> PIPE["script/web_search_pipeline.py<br/>含 VLM 图片描述钩子"]
     PIPE --> WC[("data/web_cache<br/>全文/图片 · 缓存7天")]
-    PIPE --> SEDI[高质量内容 → 知识库沉淀候选]
 
-    BOOKS[data/fish、data/flower 下的 PDF/EPUB] --> PB["script/process_books.py"]
-    PB --> PROC[("data/processed/<书名>/<br/>full.md · chunks.jsonl · images/")]
-    PROC --> BVS["script/build_vector_store.py"] --> VS
+    BOOKS[data/fish、data/flower 下的 PDF/EPUB] --> PB["script/process_books.py"] --> BVS["script/build_vector_store.py"] --> VS
+    CRAWL["crawler/ + run_crawler_ingest.py"] --> BVS
+    VID["B站/SRT + process_videos.py"] --> VS
 
-    WS --> OBS[Observation 回喂模型]
-    WDS --> OBS
-    RW --> OBS
-    PC --> OBS
-    GW --> OBS
-    LB --> OBS
-    RST --> OBS
+    HYB --> OBS[动态覆盖度判定 & 上下文截断]
     RSI --> OBS
+    RSV --> OBS
+    WDS --> OBS
+    GEN --> OBS
     OBS --> LLM
-    LLM --> FA[Final Answer：带来源引用的回答]
+    LLM --> FA[Final Answer：带来源引用与安全提示]
 ```
 
 ---
@@ -98,8 +93,8 @@ pip install trafilatura ddgs          # trafilatura 2.3.1 / ddgs 9.16
 # Gradio 网页界面（已安装：gradio 5.50）
 pip install gradio
 
-# ---- 爬虫工程（crawler/ 目录）----
-pip install scrapy                    # 未安装，运行爬虫前需安装
+# ---- 爬虫工程（crawler/ 目录）与中文 BM25 分词（已安装）----
+pip install scrapy jieba              # swift 环境中均已安装
 
 # ---- 可选组件 ----
 pip install tavily-python            # Tavily 搜索（需官网免费 Key，质量最高，直接返回正文）
@@ -122,6 +117,10 @@ pip install playwright               # JS 渲染页面兜底（当前仅预留�
 | `EMBEDDING_MODEL` | 检索时使用的 Embedding 模型名 | `Qwen3-Embedding-0.6B` |
 | `VLM_DESCRIBE_MODEL` | Gradio 图片诊断时的视觉模型名 | `Qwen3-VL-4B-Instruct` |
 | `VLM_DESCRIBE_BASE_URL` | 图片诊断视觉模型端点 | `http://localhost:8001/v1` |
+| `RETRIEVAL_SYNONYMS_PATH` | 检索侧自定义同义词表 JSON 路径 | `src/retrieval_synonyms.json` |
+| `ENABLE_QUERY_REWRITE` | 设为 `1` 时启用轻量 LLM 辅助检索关键词扩展 | `0`（默认仅规则去噪 + 词表扩展） |
+| `RERANKER_BASE_URL` | 外部 Rerank 服务端点（如 `/v1/rerank`） | 未设置时走本地 `BGE_RERANKER_MODEL` 或内置多信号精排 |
+| `BGE_RERANKER_MODEL` | 本地 HuggingFace/ModelScope 精排模型名或路径 | 未设置时使用内置向量+BM25+词面覆盖精排 |
 
 ### 2.4 启动本地对话 / 视觉模型服务（ms-swift 多卡部署）
 
@@ -173,7 +172,8 @@ CUDA_VISIBLE_DEVICES=9 swift deploy \
 | **检索同义词表**（随库自带） | 可按需增删病名/药名/俗称（支持热加载） | `src/retrieval_synonyms.json` | 被 `src/rag_retriever.py` 读取（可用 `RETRIEVAL_SYNONYMS_PATH` 覆盖） |
 | **联网搜索缓存**（自动生成） | 无需手动准备 | `data/web_cache/` | `web_deep_search` / `web_search_pipeline.py` 运行时自动写入 |
 
-> **最简初始化顺序**：将 PDF/EPUB 放入 `data/fish/` 与 `data/flower/` → 启动 `8002` Embedding 服务 → 执行 `python script/process_books.py` → 执行 `python script/build_vector_store.py` → 启动 `8001`/`8000` 模型并运行 `main.py` 或 `script/gradio_app.py`。
+> **最简初始化顺序**：将 PDF/EPUB 放入 `data/fish/` 与 `data/flower/` → 启动 `8002` Embedding 服务 → 执行 `python script/process_books.py` → 执行 `python script/build_vector_store.py` → 启动 `8001`/`8000` 模型并运行 `main.py` 或 `script/gradio_app.py`。如果没先建库直接运行 main.py 会怎样：
+程序不会报错崩溃，但知识库检索工具会返回提示“向量库目录不存在，请先运行 script/build_vector_store.py 完成建库灌库”，随后 Agent 会自动降级为仅靠联网搜索或通用常识回答，无法引用本地书籍资料。
 
 ---
 
@@ -183,9 +183,13 @@ CUDA_VISIBLE_DEVICES=9 swift deploy \
 
 前提：本地已用 `swift deploy` 启动模型服务（见 [2.4 节](#24-启动本地对话--视觉模型服务ms-swift-多卡部署)，默认 8001 / 8000 端口；若需检索本地知识库，还需启动 8002 端口 Embedding 服务），或通过 `OPENAI_BASE_URL` 指定其他 OpenAI 兼容服务。
 
+> 注意：`main.py`（以及 `script/gradio_app.py`）仅做**在线对话与检索**，**不会**自动执行 `process_books.py` 或 `build_vector_store.py`。新环境首次使用前需先完成 [2.5 节](#25-数据准备与目录放置克隆仓库后必看) 的建库步骤。
+
 ```bash
 cd /remote-home/sunxiaoting/ybkong/swift
-/remote-home/LLM/miniconda3/envs/swift/bin/python main.py
+/remote-home/LLM/miniconda3/envs/swift/bin/python main.py                  # 默认：AgentRuntime 编排（路由 + 记忆 + 混合检索 + 安全提示）
+/remote-home/LLM/miniconda3/envs/swift/bin/python main.py --no-llm-router  # 仅关键词规则路由（省一次模型调用）
+/remote-home/LLM/miniconda3/envs/swift/bin/python main.py --legacy         # 旧版单轮 ReAct（直连 ReActAgent，不做路由）
 ```
 
 启动后直接输入问题，回车发送；空回车退出。示例：
@@ -399,9 +403,9 @@ observation = format_for_agent(result)
 
 | Collection | 内容 | Embedding | 维度 |
 | --- | --- | --- | --- |
-| `text_chunks` | 书籍文本块 | Qwen3-Embedding-0.6B（Swift 部署的远程服务） | 1024 |
+| `text_chunks` | 书籍文本块 + 清洗入库的爬虫网页块 | Qwen3-Embedding-0.6B（Swift 部署的远程服务） | 1024 |
 | `images` | 书籍图鉴/配图 | Chinese-CLIP-ViT-L/14（`AI-ModelScope/chinese-clip-vit-large-patch14`，进程内推理，ModelScope 自动下载） | 768 |
-| `video_segments` | 视频片段 | — | 1024 | 预留，暂无数据 |
+| `video_segments` | 教学视频分段（字幕/摘要+时间戳+关键帧） | Qwen3-Embedding-0.6B（通过 `script/process_videos.py --ingest` 写入） | 1024 |
 
 **第 1 步：下载并部署文本 Embedding 服务（一次性）**
 
@@ -429,11 +433,13 @@ curl http://localhost:8002/v1/embeddings \
 /remote-home/LLM/miniconda3/envs/swift/bin/python script/build_vector_store.py
 
 # 常用参数
-#   --text-only / --images-only   只灌文本或只灌图片
-#   --domain fish|flower          只灌某个领域
-#   --rebuild                     换 embedding 模型后删库全部重建
-#   --embedding-url http://...    指定 embedding 服务地址
-#   --concurrency 16              编码并发数（默认 16）
+#   --text-only / --images-only     只灌文本或只灌图片
+#   --include-crawled / --crawled-only  增量灌入 data/crawled/ 爬虫数据
+#   --include-videos / --videos-only    增量灌入 data/processed_videos/ 视频分段
+#   --domain fish|flower            只灌某个领域
+#   --rebuild                       换 embedding 模型后删库全部重建
+#   --embedding-url http://...      指定 embedding 服务地址
+#   --concurrency 16                编码并发数（默认 16）
 ```
 
 灌库幂等，可重复执行；模型/维度/服务地址记录在 `data/vector_store/embedding_fingerprint.json`，与本次配置不一致时脚本会拒绝写入并提示 `--rebuild`。
@@ -486,7 +492,7 @@ for dist, meta in zip(img_result["distances"][0], img_result["metadatas"][0]):
 
 - Chroma 1.5.x 批量写入时偶发 `InternalError: Error in compaction`（后台异步 compaction 与写入冲突），`upsert_batched` 已内置 6 次指数退避重试，灌库过程中出现后自动恢复，无需手工干预。
 - Qwen3-Embedding 的 Swift 服务**每次请求只接受单条文本**，灌库靠 `--concurrency` 多线程提速；该服务单请求延迟约 1.4s，全量灌库约 10 分钟。
-- `video_segments` 仅预留 collection 名，暂无视频数据，脚本不会创建。
+- 知识库文本检索已升级为 `RAGRetriever.hybrid_search_text`（查询改写 + 向量检索 + `jieba`/BM25 + RRF 融合 + 精排 + 动态覆盖度判定与上下文截断）；视频检索通过 `script/process_videos.py` 灌入 `video_segments` 后即可由 `search_video` 工具直接召回带 `?t=` 时间戳的片段。
 
 ### 3.5 Gradio 网页界面：`script/gradio_app.py`（方案 4.2 / 应用层）
 
@@ -617,16 +623,32 @@ scrapy crawl mlcscs                        # 站点小可直接全量
 
 ```
 swift/
-├── main.py                          # ReAct 智能体入口（交互对话）
+├── main.py                          # 对话入口（默认走 AgentRuntime 编排，--legacy 走单轮 ReAct）
 ├── 多模态RAG-Agent智能养护助手方案.md  # 完整方案设计
-├── 待办.md                           # 方案组件缺口清单与建设计划
+├── 现存问题.md                       # 核验与修复跟踪清单
 ├── src/
 │   ├── react_agent.py               # ReAct Agent 框架 + ChatLLM（主备端点自动切换）
-│   ├── agent_tools.py               # 工具集：搜索/读网页/深度搜索/天气/百科/花草养护
+│   ├── agent_policy.py              # CLI 与 Gradio 共用的核心回答与安全规范
+│   ├── agent_tools.py               # 通用工具：搜索/读网页/深度搜索（含 VLM 识图钩子）/天气/百科/花草养护
 │   ├── embedding_client.py          # 4.1 Qwen3-Embedding 远程编码器 + Chinese-CLIP 本地图片编码器
 │   ├── vector_store.py              # 4.1 Chroma collection schema / upsert / 模型指纹
 │   ├── rag_retriever.py             # 4.2 混合检索（BM25+向量+RRF+精排）/ 视频检索
-│   └── retrieval_synonyms.json      # 检索侧可插拔同义词表（支持热加载）
+│   ├── retrieval_synonyms.json      # 检索侧可插拔同义词表（支持热加载）
+│   ├── log_setup.py                 # 统一日志配置
+│   └── orchestrator/                # Agent 编排层
+│       ├── runtime.py               # AgentRuntime 统一入口与入口工具隔离配置
+│       ├── router.py                # IntentRouter 领域意图路由（当前消息优先计分）
+│       ├── strategies.py            # ReActStrategy（CLI）与 DeterministicRAGStrategy（Gradio）
+│       ├── rag_evidence.py          # 确定性检索、动态覆盖度判定与图鉴筛选
+│       ├── rag_answer.py            # 直答 / 谨慎作答 / 联网 ReAct 构建
+│       ├── vision.py                # VLM 识图与以文搜图查询提取
+│       ├── builtin_tools.py         # 域绑定 RAG 工具（search_text / search_image / search_video）
+│       └── domains.py / prompts.py / registry.py / memory.py / schema.py
+├── tests/                           # 单元测试
+│   ├── test_deterministic_strategy.py
+│   ├── test_hybrid_and_data_pipeline.py
+│   ├── test_policy_consistency.py
+│   └── test_runtime.py
 ├── script/
 │   ├── process_books.py             # 3.2.1 书籍 PDF/EPUB 处理流水线
 │   ├── process_videos.py            # B 站/本地教学视频字幕分段与入库流水线
