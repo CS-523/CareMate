@@ -386,10 +386,16 @@ def _probe_openai_endpoint(
         return {"ok": False, "latencyMs": 0, "error": "服务地址需为 http:// 或 https://", "availableModels": [], "missingModels": []}
 
     models_url = f"{clean_url}/models"
+    host = (parsed.hostname or "").lower()
     t0 = time.perf_counter()
     try:
         req = urllib.request.Request(models_url, headers={"Accept": "application/json"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        if host in {"localhost", "127.0.0.1", "::1", "0.0.0.0"}:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            resp_ctx = opener.open(req, timeout=timeout)
+        else:
+            resp_ctx = urllib.request.urlopen(req, timeout=timeout)
+        with resp_ctx as resp:
             raw = resp.read().decode("utf-8", errors="ignore")
         latency_ms = int((time.perf_counter() - t0) * 1000)
         data = json.loads(raw) if raw.strip() else {}
