@@ -67,6 +67,16 @@ def gather_text_evidence(
         hits = search_fn(question, k=DEFAULT_TEXT_TOP_K, domain=domain)
     except VectorStoreUnavailable as exc:
         return (f"【知识库暂不可用：{exc}】", citations, False)
+    except Exception as exc:  # noqa: BLE001 - NFS 下偶发旧句柄失效，重置单例重试一次
+        try:
+            RAGRetriever._shared = None
+            retriever = RAGRetriever.shared()
+            search_fn = getattr(retriever, "hybrid_search_text", None) or retriever.search_text
+            hits = search_fn(question, k=DEFAULT_TEXT_TOP_K, domain=domain)
+        except VectorStoreUnavailable as exc2:
+            return (f"【知识库暂不可用：{exc2}】", citations, False)
+        except Exception:
+            return (f"【知识库检索异常：{type(exc).__name__}: {exc}】", citations, False)
     if not hits:
         return "【知识库中未检索到相关内容】", citations, False
 

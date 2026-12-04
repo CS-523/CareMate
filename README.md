@@ -9,8 +9,10 @@
 | --- | --- | --- |
 | `main.py` | Agent 编排层 | 命令行多轮对话入口（基于 `AgentRuntime` + `ReActStrategy`：意图路由、会话记忆、混合检索、联网兜底与安全提示） |
 | `script/gradio_app.py` | 应用层 | Gradio 网页界面（基于 `DeterministicRAGStrategy`：先图后文 VLM 识图诊断、图鉴内嵌、安全提示与来源引用） |
+| `script/fastapi_server.py` | 应用层 | 新版 CareMate FastAPI 后端服务（默认托管 `web/dist` 前端 + SSE 流式诊断 + 知识库分页 + B站扫码/视频入库） |
+| `script/bili_qr_login.py` | 工具脚本 | B站手机扫码自动登录独立模块（支持 CLI 单独调试） |
 | `script/process_books.py` | 3.2.1 | 批量处理养鱼养花书籍（PDF/EPUB），输出结构化分块与图鉴图片 |
-| `script/process_videos.py` | 3.2.3 | B 站 CC 字幕 / 本地 SRT 视频分段流水线（可选 `ffmpeg` 抽帧 + VLM 描述），写入 `video_segments` |
+| `script/process_videos.py` | 3.2.3 | B 站 CC 字幕 / 离线 FunASR 语音转写 / 本地 SRT 视频分段流水线，写入 `video_segments` |
 | `script/run_crawler_ingest.py` | 3.2.2 | 一键运行 Scrapy 爬虫并将 `data/crawled/` 增量去重灌入 `text_chunks` |
 | `script/web_search_pipeline.py` | 3.2.4 | 网页在线搜索：多引擎搜索 → 并发全文抓取 → 图片 VLM 描述 → 多层过滤 → 分块打分 → 缓存沉淀 |
 | `script/build_vector_store.py` | 4.1 | 向量库灌库：书籍文本/图片、爬虫增量数据、视频分段写入 Chroma |
@@ -95,6 +97,17 @@ pip install gradio
 
 # ---- 爬虫工程（crawler/ 目录）与中文 BM25 分词（已安装）----
 pip install scrapy jieba              # swift 环境中均已安装
+
+# ---- 离线视频语音转写（无 CC 字幕 B站视频自动兜底，V100 显存约 2~3GB）----
+pip install -U funasr modelscope kaldi-native-fbank yt-dlp imageio-ffmpeg
+
+# 下载 FunASR 离线标准三件套到默认 ModelScope 缓存目录（可在网页设置或 MODELSCOPE_CACHE_MODELS 指定）
+# 1. 主 ASR 模型（Paraformer 大版，支持时间戳 + 热词）
+modelscope download --model iic/speech_seaco_paraformer_large_asr_nat-zh-cn-16k-common-vocab8404-pytorch
+# 2. 语音活动检测（切分长音频，防爆显存）
+modelscope download --model iic/speech_fsmn_vad_zh-cn-16k-common-pytorch
+# 3. 标点恢复（用于切分句子级时间戳）
+modelscope download --model iic/punc_ct-transformer_cn-en-common-vocab471067-large
 
 # ---- 可选组件 ----
 pip install tavily-python            # Tavily 搜索（需官网免费 Key，质量最高，直接返回正文）
@@ -513,6 +526,26 @@ cd /remote-home/sunxiaoting/ybkong/swift
 
 > 界面内嵌的书籍图鉴由 Gradio 直接返回 `data/processed/` 下的图片文件，启动时已通过 `allowed_paths` 仅授权该目录（目录外文件请求返回 403）。经下条 SSH 本地转发访问时，图片同样走隧道，无需额外开放端口。
 
+#### 新版 CareMate 工作台（`script/fastapi_server.py` + `web/`）
+
+采用前后端代码隔离架构（`web/` 为独立 React 前端工程，`script/fastapi_server.py` 为 FastAPI API 后端），并默认自动托管 `web/dist` 构建产物，支持单命令一键启动：
+
+```bash
+# 1. 仅在修改 web/ 前端源码后需要重新打包
+cd web && npm run build && cd ..
+
+# 2. 单端口启动前后端（默认 http://localhost:7861）
+uvicorn script.fastapi_server:app --host 0.0.0.0 --port 7861
+
+# 可选：若需指定离线 FunASR 使用的 GPU（进程内默认使用 cuda:0，即所见第 0 张卡）
+CUDA_VISIBLE_DEVICES=2 uvicorn script.fastapi_server:app --host 0.0.0.0 --port 7861
+
+# 可选：同时挂载原 /gradio 页面
+CAREMATE_MOUNT_GRADIO=1 uvicorn script.fastapi_server:app --host 0.0.0.0 --port 7861
+```
+
+> 说明：离线 FunASR 三件套（Paraformer + FSMN-VAD + CT-Punc）与本地 `Chinese-CLIP-ViT-L/14` 均在后端进程内按需加载，其中 FunASR 转写结束后会自动 `del asr_model` 并 `torch.cuda.empty_cache()` 释放显存；模型根目录与组件路径均可在网页端「系统与模型配置 -> 02」实时修改与校验。
+
 #### 远程访问（SSH 端口隧道）
 
 界面跑在服务器上、未对公网开放时，在**自己的电脑**上执行：
@@ -657,7 +690,10 @@ swift/
 │   ├── web_search_pipeline.py       # 3.2.4 网页搜索（全文抓取+过滤）流水线
 │   ├── build_vector_store.py        # 4.1 向量库灌库（书籍/爬虫/视频）
 │   ├── gradio_app.py                # Gradio 网页界面（多轮对话+图片诊断）
+│   ├── fastapi_server.py            # 新版 CareMate FastAPI 后端（托管 web/dist + /api/*）
+│   ├── bili_qr_login.py             # B站手机扫码自动登录独立模块
 │   └── train.sh
+├── web/                             # 新版 React + Vite 前端工作台（前后端代码隔离）
 ├── crawler/                         # 3.2.2 Scrapy 爬虫工程
 │   ├── scrapy.cfg
 │   └── care_spider/                 # 配置/Item/管道 + 五个站点 Spider

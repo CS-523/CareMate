@@ -289,6 +289,80 @@ def _find_html_redirect(page: str, base_url: str) -> str:
     return ""
 
 
+_MEDIA_IMG_RE = re.compile(
+    r"<img\b[^>]*>", re.IGNORECASE
+)
+_MEDIA_VID_RE = re.compile(
+    r"<(?:video|source|iframe)\b[^>]*>", re.IGNORECASE
+)
+_ATTR_RE = re.compile(
+    r"""([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"""
+)
+_NOISE_IMG_RE = re.compile(
+    r"(logo|icon|avatar|emoji|spacer|pixel|tracking|badge|banner|button|loading|\.svg(?:\?|$))",
+    re.IGNORECASE,
+)
+
+
+def _parse_attrs(tag_html: str) -> dict:
+    attrs = {}
+    for m in _ATTR_RE.finditer(tag_html):
+        key = m.group(1).lower()
+        val = m.group(2) if m.group(2) is not None else (m.group(3) if m.group(3) is not None else m.group(4))
+        attrs[key] = html_lib.unescape(val or "").strip()
+    return attrs
+
+
+def _extract_media_notes(page: str, base_url: str, max_imgs: int = 5, max_vids: int = 3) -> str:
+    """从网页 HTML 中抽取有效配图（URL + alt 图注）与嵌入视频链接。"""
+    imgs: List[str] = []
+    seen_imgs = set()
+    for m in _MEDIA_IMG_RE.finditer(page):
+        attrs = _parse_attrs(m.group(0))
+        src = attrs.get("data-src") or attrs.get("data-original") or attrs.get("src") or ""
+        if not src or src.startswith("data:"):
+            continue
+        abs_url = urllib.parse.urljoin(base_url, src)
+        if not abs_url.startswith(("http://", "https://")) or _NOISE_IMG_RE.search(abs_url):
+            continue
+        if abs_url in seen_imgs:
+            continue
+        seen_imgs.add(abs_url)
+        alt = re.sub(r"\s+", " ", attrs.get("alt") or attrs.get("title") or "").strip()[:60]
+        imgs.append(f"- {alt + '：' if alt else ''}{abs_url}")
+        if len(imgs) >= max_imgs:
+            break
+
+    vids: List[str] = []
+    seen_vids = set()
+    for m in _MEDIA_VID_RE.finditer(page):
+        attrs = _parse_attrs(m.group(0))
+        src = attrs.get("src") or attrs.get("data-src") or ""
+        if not src or src.startswith("data:"):
+            continue
+        abs_url = urllib.parse.urljoin(base_url, src)
+        if not abs_url.startswith(("http://", "https://")):
+            continue
+        is_video_src = any(
+            k in abs_url.lower()
+            for k in (".mp4", ".m3u8", ".webm", "bilibili.com", "youku.com", "qq.com", "youtube.com", "video")
+        )
+        if not is_video_src or abs_url in seen_vids:
+            continue
+        seen_vids.add(abs_url)
+        title = re.sub(r"\s+", " ", attrs.get("title") or "").strip()[:60]
+        vids.append(f"- {title + '：' if title else ''}{abs_url}")
+        if len(vids) >= max_vids:
+            break
+
+    parts: List[str] = []
+    if imgs:
+        parts.append("[网页配图]\n" + "\n".join(imgs))
+    if vids:
+        parts.append("[网页视频]\n" + "\n".join(vids))
+    return "\n\n".join(parts)
+
+
 def _fetch_text(url: str, _hops: int = 0) -> str:
     req = urllib.request.Request(url, headers={"User-Agent": _UA, "Accept-Language": "zh-CN,zh;q=0.9"})
     try:
@@ -302,15 +376,35 @@ def _fetch_text(url: str, _hops: int = 0) -> str:
         raise RuntimeError(f"网络请求失败：{exc.reason}") from exc
 
     page = _decode(raw, content_type)
-    extractor = _TextExtractor()
-    extractor.feed(page)
-    text = extractor.text()
+    text = ""
+    try:
+        import trafilatura
+
+        extracted = trafilatura.extract(page, url=final_url, include_comments=False)
+        if extracted and len(extracted.strip()) >= 50:
+            text = extracted.strip()
+    except Exception:
+        pass
+    if not text:
+        extractor = _TextExtractor()
+        extractor.feed(page)
+        text = extractor.text()
 
     # 正文为空时，可能是搜索引擎的 JS/meta 跳转页，最多跟随 2 跳，防止连环跳转
     if len(text.strip()) < 50 and _hops < 2:
         target = _find_html_redirect(page, final_url)
         if target:
             return _fetch_text(target, _hops + 1)
+    media_notes = _extract_media_notes(page, final_url)
+    if media_notes:
+        if text:
+            # 为媒体摘要预留空间，避免纯文本超长把图片/视频信息顶掉
+            max_body = max(600, _TEXT_LIMIT - len(media_notes) - 40)
+            if len(text) > max_body:
+                text = text[:max_body] + "\n...（正文已精简）"
+            text = f"{text}\n\n{media_notes}"
+        else:
+            text = media_notes
     return text
 
 
@@ -322,6 +416,14 @@ def read_webpage(url: str) -> str:
     正文较长时只返回前 2000 字符（与 Observation 上限对齐）。
     """
     text = _fetch_text(url)
+    if not text and "baike.baidu.com/item/" in url:
+        try:
+            seg = urllib.parse.urlparse(url).path.split("/item/", 1)[1].split("/", 1)[0]
+            kw = urllib.parse.unquote(seg).strip()
+            if kw:
+                return lookup_baike(kw)
+        except Exception:
+            pass
     if len(text) > _TEXT_LIMIT:
         # 为截断提示预留空间，保证最终输出不超过 _TEXT_LIMIT，
         # 避免 react_agent 的 Observation 截断把提示语一并切掉
@@ -424,7 +526,7 @@ def lookup_baike(keyword: str) -> str:
     """
     url = (
         "https://baike.baidu.com/api/openapi/BaikeLemmaCardApi?scope=103&format=json"
-        "&appid=379020&bk_key=%s&bk_length=1000" % urllib.parse.quote(keyword)
+        "&appid=379020&bk_key=%s&bk_length=2000" % urllib.parse.quote(keyword)
     )
     data = json.loads(_http_get(url, timeout=10).decode("utf-8", "ignore"))
     if not data.get("id") or not data.get("title"):
@@ -435,8 +537,18 @@ def lookup_baike(keyword: str) -> str:
     abstract = _strip_tags(data.get("abstract", ""))
     link = "https://baike.baidu.com/item/" + urllib.parse.quote(title)
     lines = [f"【{title}】" + (f"（{desc}）" if desc else "")]
+    card_items = []
+    for c in data.get("card") or []:
+        cname = _strip_tags(str(c.get("name") or "")).strip()
+        cval = "、".join(_strip_tags(str(v)) for v in (c.get("value") or []) if v)
+        if cname and cval:
+            card_items.append(f"{cname}: {cval}")
+    if card_items:
+        lines.append("基本信息：" + " | ".join(card_items[:12]))
     if abstract:
         lines.append(abstract)
+    if data.get("image"):
+        lines.append(f"百科配图：{data['image']}")
     lines.append(f"来源：{link}")
     return "\n".join(lines)
 

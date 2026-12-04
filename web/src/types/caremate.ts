@@ -111,6 +111,9 @@ export interface CareMateSettings {
   asrModel: string;
   vadModel: string;
   puncModel: string;
+  baiduApiKey?: string;
+  baiduSecretKey?: string;
+  baiduBearerToken?: string;
   textStrongScore: number;
   textWeakScore: number;
   topK: number;
@@ -157,4 +160,5 @@ export interface BackendHealthStatus {
   gradioMounted?: boolean;
   sameOriginFastapi?: boolean;
   asrPipeline?: AsrPipelineStatus;
+  baiduVisionConfigured?: boolean;
 }

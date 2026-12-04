@@ -11,10 +11,12 @@ Synthesize → Reflect），并在 :class:`~src.orchestrator.CareAgent` 中按
 
 from __future__ import annotations
 
+import inspect
 import re
 from typing import Any, Callable, Dict, List, Optional, Protocol
 
 from ..react_agent import LLMFn, ReActAgent, Tool
+from .baidu_vision import identify_species_baidu, is_baidu_vision_configured
 from .memory import ConversationMemory, UserProfile
 from .prompts import CHITCHAT_SYSTEM_PROMPT, compose_system_prompt
 from .rag_answer import build_web_react_agent, direct_answer
@@ -251,9 +253,24 @@ class DeterministicRAGStrategy:
         evidence_parts: List[str] = []
         agent: Optional[ReActAgent] = None
 
-        # 1) 图片：先做 VLM 客观描述，使症状/品种信息能参与后续文本检索
+        # 1) 图片：先做 VLM 客观描述（若开启联网且配置了百度识图，则同步调用百度动植物识别定种）
         image_desc = ""
+        baidu_species_hint = ""
         if image_path:
+            if allow_web and is_baidu_vision_configured():
+                try:
+                    yield status("① 正在调用百度公网图像识别定种 …", citations)
+                    baidu_res = identify_species_baidu(image_path, domain=domain)
+                    if baidu_res.get("ok") and baidu_res.get("summary"):
+                        evidence_parts.append(baidu_res["summary"])
+                        for c in baidu_res.get("citations") or []:
+                            if c not in citations:
+                                citations.append(c)
+                        top_item = (baidu_res.get("items") or [{}])[0]
+                        baidu_species_hint = str(top_item.get("name") or "").strip()
+                except Exception as exc:  # noqa: BLE001 - 公网识图故障不阻断本地流程
+                    evidence_parts.append(f"（百度图像识别暂不可用：{exc}）")
+
             try:
                 yield status("① 视觉模型正在识别图片 …", citations)
                 image_desc = (vlm_describe_image(image_path) or "").strip()
@@ -273,6 +290,8 @@ class DeterministicRAGStrategy:
             if image_desc
             else request.text
         )
+        if baidu_species_hint and baidu_species_hint not in text_query:
+            text_query = f"{baidu_species_hint} {text_query}".strip()
         text_evidence, text_cites, covered = gather_text_evidence(text_query, domain)
         evidence_parts.append(text_evidence)
         citations.extend(text_cites)
@@ -281,9 +300,14 @@ class DeterministicRAGStrategy:
         if image_desc:
             try:
                 yield status("正在检索相似图片 …", citations)
-                image_evidence, image_cites, display_images = gather_image_evidence(
-                    image_desc, request.text, domain
-                )
+                if "image_path" in inspect.signature(gather_image_evidence).parameters:
+                    image_evidence, image_cites, display_images = gather_image_evidence(
+                        image_desc, request.text, domain, image_path=image_path
+                    )
+                else:
+                    image_evidence, image_cites, display_images = gather_image_evidence(
+                        image_desc, request.text, domain
+                    )
                 evidence_parts.append(image_evidence)
                 citations.extend(image_cites)
             except Exception as exc:  # noqa: BLE001 - 相似图检索异常不阻断文字问答
@@ -346,6 +370,9 @@ class DeterministicRAGStrategy:
         }]
         if mode == "web_react":
             steps.extend(list(getattr(agent, "trace", [])))
+            for cite in _extract_citations(answer, steps):
+                if cite not in citations:
+                    citations.append(cite)
 
         result = AgentResult(
             answer=answer,

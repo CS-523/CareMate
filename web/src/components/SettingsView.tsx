@@ -478,6 +478,50 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               className="w-full rounded-lg border border-[#D8D1C4] bg-white px-3 py-2 text-xs font-mono text-[#1B2420] focus:outline-none focus:border-[#1E4D3B]"
             />
           </div>
+
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <label className="text-xs font-semibold text-[#1B2420]">
+                  百度智能云「动物/植物识别」API Key &amp; Secret Key（可选，公网以图定种）
+                </label>
+                <HelpTooltip
+                  title="百度智能云图像识别 API（AK / SK 鉴权）"
+                  description="填入您在百度智能云控制台创建的「图像识别」应用 API Key 与 Secret Key（或环境变量 BAIDU_API_KEY / BAIDU_SECRET_KEY），后端会自动换取并缓存 access_token。开启「允许联网」并上传鱼/花照片时，系统会先调百度动物/植物识别接口精准定种并附带百度百科链接。"
+                  recommended="填写 API Key 与 Secret Key"
+                />
+              </div>
+              {health.mode === 'fastapi' && (
+                <span
+                  className={`text-[11px] font-medium ${
+                    health.baiduVisionConfigured ? 'text-[#15803D]' : 'text-[#5A6760]'
+                  }`}
+                >
+                  {health.baiduVisionConfigured ? '后端已配置鉴权' : '未配置（仅使用本地 VLM）'}
+                </span>
+              )}
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <input
+                type="password"
+                value={draft.baiduApiKey ?? ''}
+                onChange={(e) =>
+                  setDraft({ ...draft, baiduApiKey: e.target.value })
+                }
+                placeholder="API Key（例如 eViL5...）"
+                className="w-full rounded-lg border border-[#D8D1C4] bg-white px-3 py-2 text-xs font-mono text-[#1B2420] focus:outline-none focus:border-[#1E4D3B]"
+              />
+              <input
+                type="password"
+                value={draft.baiduSecretKey ?? ''}
+                onChange={(e) =>
+                  setDraft({ ...draft, baiduSecretKey: e.target.value })
+                }
+                placeholder="Secret Key（例如 zVI58...）"
+                className="w-full rounded-lg border border-[#D8D1C4] bg-white px-3 py-2 text-xs font-mono text-[#1B2420] focus:outline-none focus:border-[#1E4D3B]"
+              />
+            </div>
+          </div>
         </div>
       </section>
 

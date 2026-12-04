@@ -192,7 +192,7 @@ class ChatStreamRequest(BaseModel):
     text: str
     session_id: str = "web-default"
     domain: str = "auto"  # auto | fish | flower
-    allow_web: bool = False
+    allow_web: bool = True
     history_text: str = ""
     image_base64: Optional[str] = None
 
@@ -277,6 +277,8 @@ def health() -> Dict[str, Any]:
     except Exception:
         pass
 
+    from src.orchestrator.baidu_vision import is_baidu_vision_configured
+
     return {
         "ok": True,
         "mode": "fastapi",
@@ -286,6 +288,7 @@ def health() -> Dict[str, Any]:
         "stats": stats,
         "settings": RUNTIME_SETTINGS,
         "asrPipeline": asr_pipeline,
+        "baiduVisionConfigured": is_baidu_vision_configured(),
     }
 
 
@@ -296,10 +299,31 @@ def get_settings() -> Dict[str, Any]:
 
 @app.post("/api/settings")
 def update_settings(payload: Dict[str, Any]) -> Dict[str, Any]:
-    RUNTIME_SETTINGS.update(payload)
+    secret_keys = {"baiduApiKey", "baiduSecretKey", "baiduBearerToken"}
+    safe_payload = {k: v for k, v in payload.items() if k not in secret_keys}
+    RUNTIME_SETTINGS.update(safe_payload)
     try:
         from src import rag_retriever
         from src.orchestrator import rag_evidence
+
+        if "baiduApiKey" in payload:
+            ak_val = str(payload["baiduApiKey"] or "").strip()
+            if ak_val:
+                os.environ["BAIDU_API_KEY"] = ak_val
+            else:
+                os.environ.pop("BAIDU_API_KEY", None)
+        if "baiduSecretKey" in payload:
+            sk_val = str(payload["baiduSecretKey"] or "").strip()
+            if sk_val:
+                os.environ["BAIDU_SECRET_KEY"] = sk_val
+            else:
+                os.environ.pop("BAIDU_SECRET_KEY", None)
+        if "baiduBearerToken" in payload:
+            token_val = str(payload["baiduBearerToken"] or "").strip()
+            if token_val:
+                os.environ["BAIDU_IMAGE_BEARER_TOKEN"] = token_val
+            else:
+                os.environ.pop("BAIDU_IMAGE_BEARER_TOKEN", None)
 
         if "textStrongScore" in payload:
             strong = float(payload["textStrongScore"])
@@ -449,7 +473,8 @@ def list_kb_items(
             return clauses[0] if len(clauses) == 1 else {"$and": clauses}
 
         if query_text:
-            matched: List[Dict[str, Any]] = []
+            tokens = [t for t in re.split(r"[\s·>》]+", query_text.replace("《", " ")) if t]
+            matched_raw: List[tuple] = []
             for col_name, col_key in col_specs:
                 try:
                     col = client.get_collection(col_name)
@@ -464,16 +489,27 @@ def list_kb_items(
                         got.get("documents") or [],
                         got.get("metadatas") or [],
                     ):
-                        rec = _format_kb_record(col_key, str(rid), doc, meta)
-                        if collection == "text_chunks" and rec["collection"] != "text_chunks":
+                        m = meta or {}
+                        if col_key == "text_chunks" and collection == "text_chunks" and m.get("source_type") == "web":
                             continue
-                        hay = f"{rec.get('title', '')} {rec.get('citation', '')} {rec.get('content', '')} {rec.get('sourceLabel', '')}".lower()
-                        if query_text in hay:
-                            matched.append(rec)
+                        hay_parts = [str(doc or "")]
+                        for mk in ("book", "source", "chapter_path", "pages", "title", "bvid", "uploader", "caption", "source_book", "context", "page"):
+                            if m.get(mk):
+                                hay_parts.append(str(m.get(mk)))
+                        if m.get("page"):
+                            hay_parts.append(f"第 {m.get('page')} 页")
+                        if m.get("pages"):
+                            hay_parts.append(f"第 {m.get('pages')} 页")
+                        hay = " ".join(hay_parts).lower()
+                        if all(t in hay for t in tokens):
+                            matched_raw.append((col_key, str(rid), doc, meta))
                 except Exception:
                     continue
-            total = len(matched)
-            records = matched[offset : offset + limit]
+            total = len(matched_raw)
+            records = [
+                _format_kb_record(ck, rid, doc, meta)
+                for ck, rid, doc, meta in matched_raw[offset : offset + limit]
+            ]
         elif len(col_specs) == 1:
             col_name, col_key = col_specs[0]
             try:
@@ -585,6 +621,24 @@ def chat_stream(req: ChatStreamRequest):
                     yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
                 elif event.get("kind") == "result":
                     res = event["result"]
+                    steps = list(getattr(res, "steps", []) or [])
+                    mode_val = "fastapi_live"
+                    if steps and isinstance(steps[0], dict):
+                        raw_mode = steps[0].get("mode")
+                        if raw_mode == "direct":
+                            mode_val = "direct_rag"
+                        elif raw_mode in ("web_react", "cautious"):
+                            mode_val = raw_mode
+                    for step in steps[1:]:
+                        if isinstance(step, dict) and step.get("action"):
+                            action = str(step.get("action"))
+                            action_input = str(step.get("action_input") or "")[:100]
+                            trace_payload = {
+                                "kind": "status",
+                                "text": f"④ 联网工具 {action}({action_input})",
+                                "citations": list(res.citations or []),
+                            }
+                            yield f"data: {json.dumps(trace_payload, ensure_ascii=False)}\n\n"
                     images = []
                     for i, im in enumerate(getattr(res, "display_images", []) or []):
                         if isinstance(im, dict):
@@ -604,7 +658,7 @@ def chat_stream(req: ChatStreamRequest):
                             "citations": list(res.citations or []),
                             "displayImages": images,
                             "safetyWarnings": list(getattr(res, "safety_warnings", []) or []),
-                            "routeMode": "fastapi_live",
+                            "routeMode": mode_val,
                         },
                     }
                     yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"

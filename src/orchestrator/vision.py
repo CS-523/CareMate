@@ -50,10 +50,14 @@ def vlm_describe_image(image_path: str) -> str:
 
     llm = ChatLLM(models=_vlm_candidates(), max_tokens=512, timeout=90)
     prompt = (
-        "请仔细观察这张图片。如果是观赏鱼，描述：鱼种（若可判断）、体表异常"
-        "（白点/白膜/溃烂/发黑/出血等）、鱼鳍与游动状态；如果是植物，描述："
-        "植物种类（若可判断）、叶片/茎/根的异常（发黄/斑点/腐烂/虫痕等）。"
-        "只描述客观可见内容，不要给出治疗方案。"
+        "请仔细观察这张图片，优先客观描述可观察到的形态与环境特征，不要直接把猜测品种当成定论：\n"
+        "1. 如果是观赏鱼/水族：依次描述体型轮廓（如长条形/侧扁/圆盘状）、头部与口器"
+        "（如是否下位吸盘嘴；微小口须若看不清请写“未见明显长须/不易分辨”，切勿武断写“绝对无须”）、体色与斑纹、各鱼鳍形态、所处环境"
+        "（如淡水草缸/沉木/贴壁/底层还是中上层），以及体表异常（白点/白膜/溃烂/发黑/出血等）；"
+        "仅在有把握时在最后附 1~2 个候选品种（不确定请标注“仅供参考，需结合特征核实”）。\n"
+        "2. 如果是植物/花草：依次描述株型、叶片形状/质地/叶脉颜色、花朵或茎干形态，以及"
+        "黄叶/斑点/腐烂/虫痕等异常；候选品种不确定时同样标注“仅供参考”。\n"
+        "只描述客观可见内容，不要给出治疗或养护方案。"
     )
     return llm([{
         "role": "user",
@@ -113,20 +117,32 @@ def gather_image_evidence(
     image_desc: str,
     user_question: str,
     domain: Optional[str],
+    image_path: Optional[str] = None,
 ) -> Tuple[str, List[str], List[Dict[str, Any]]]:
     """返回（图片证据文本，来源引用，可在对话区展示的相似图鉴）。
 
-    文本知识库检索由 gather_text_evidence 统一完成，此处只负责
-    VLM 图片描述 + 相似图片检索，避免重复检索。
+    优先使用本地图片经 Chinese-CLIP 直接「以图搜图」匹配书籍图鉴，
+    不可用时回退为基于视觉描述文本的以文搜图。
     """
     citations: List[str] = []
     display_images: List[Dict[str, Any]] = []
     blocks = [f"【图片识别结果】{image_desc}"]
     retriever = RAGRetriever.shared()
     try:
-        image_hits = retriever.search_images_by_text(
-            f"{image_desc} {user_question}".strip(), k=IMAGE_DISPLAY_K, domain=domain
-        )
+        image_hits: List[Any] = []
+        if image_path and hasattr(retriever, "search_images_by_image"):
+            try:
+                raw_hits = retriever.search_images_by_image(
+                    image_path, k=IMAGE_DISPLAY_K, domain=domain
+                )
+                if isinstance(raw_hits, list):
+                    image_hits = raw_hits
+            except Exception:
+                image_hits = []
+        if not image_hits:
+            image_hits = retriever.search_images_by_text(
+                f"{image_desc} {user_question}".strip(), k=IMAGE_DISPLAY_K, domain=domain
+            )
         display_images = collect_display_images(image_hits)
         if image_hits:
             blocks.append(f"\n【相似病例/图鉴图片（{len(image_hits)} 张）】")

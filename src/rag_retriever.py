@@ -700,6 +700,24 @@ class RAGRetriever:
         )
         return self._to_hits(res)
 
+    def _query_image_collection(
+        self,
+        vector: List[float],
+        k: int = 5,
+        domain: Optional[str] = "__default__",
+    ) -> List[RetrievalHit]:
+        where = self._domain_where(domain)
+        res = self._image_coll.query(
+            query_embeddings=[vector],
+            n_results=k,
+            where=where,
+            include=["metadatas", "distances"],
+        )
+        hits = self._to_hits(res, text_key="caption")
+        for hit in hits:
+            hit.image_path = _resolve_image_path(hit.metadata)
+        return hits
+
     def search_images_by_text(
         self,
         query: str,
@@ -714,18 +732,23 @@ class RAGRetriever:
             )
         embedder = self._ensure_image_embedder()
         vector = _as_vector_list(embedder.encode_texts([query]))[0]
+        return self._query_image_collection(vector, k=k, domain=domain)
 
-        where = self._domain_where(domain)
-        res = self._image_coll.query(
-            query_embeddings=[vector],
-            n_results=k,
-            where=where,
-            include=["metadatas", "distances"],
-        )
-        hits = self._to_hits(res, text_key="caption")
-        for hit in hits:
-            hit.image_path = _resolve_image_path(hit.metadata)
-        return hits
+    def search_images_by_image(
+        self,
+        image_path: str,
+        k: int = 5,
+        domain: Optional[str] = "__default__",
+    ) -> List[RetrievalHit]:
+        """用本地图片经 Chinese-CLIP 直接以图搜图（匹配 Chroma images 书籍图鉴）。"""
+        self._ensure_store()
+        if self._image_coll is None:
+            raise VectorStoreUnavailable(
+                f"collection {IMAGE_COLLECTION!r} 不存在，图片库可能还在构建中"
+            )
+        embedder = self._ensure_image_embedder()
+        vector = _as_vector_list(embedder.encode_images([image_path]))[0]
+        return self._query_image_collection(vector, k=k, domain=domain)
 
     def _ensure_bm25(self) -> Optional[_BM25Index]:
         self._ensure_store()

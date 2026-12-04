@@ -35,6 +35,7 @@ interface KnowledgeBaseViewProps {
   settings?: CareMateSettings;
   sameOriginFastapi?: boolean;
   isFastapiConnected?: boolean;
+  jumpTarget?: { query: string; collection?: 'all' | KnowledgeCollection; nonce: number } | null;
   onToggleEnabled: (id: string) => void;
   onDeleteItem: (id: string) => void;
   onOpenBookUpload: () => void;
@@ -73,14 +74,25 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
   settings,
   sameOriginFastapi,
   isFastapiConnected,
+  jumpTarget,
   onToggleEnabled,
   onDeleteItem,
   onOpenBookUpload,
 }) => {
-  const [collectionFilter, setCollectionFilter] = useState<'all' | KnowledgeCollection>('all');
+  const [collectionFilter, setCollectionFilter] = useState<'all' | KnowledgeCollection>(
+    () => jumpTarget?.collection || 'all',
+  );
   const [domainFilter, setDomainFilter] = useState<CareDomain>('auto');
-  const [searchText, setSearchText] = useState('');
+  const [searchText, setSearchText] = useState(() => jumpTarget?.query || '');
   const [page, setPage] = useState(0);
+
+  useEffect(() => {
+    if (!jumpTarget) return;
+    setSearchText(jumpTarget.query);
+    setCollectionFilter(jumpTarget.collection || 'all');
+    setDomainFilter('auto');
+    setPage(0);
+  }, [jumpTarget]);
   const [remotePage, setRemotePage] = useState<{
     items: KnowledgeRecord[];
     total: number;

@@ -91,6 +91,7 @@ export async function checkBackendHealth(
           stats?: BackendHealthStatus['stats'];
           gradioMounted?: boolean;
           asrPipeline?: BackendHealthStatus['asrPipeline'];
+          baiduVisionConfigured?: boolean;
         };
         if (data.mode === 'fastapi') {
           return {
@@ -102,6 +103,7 @@ export async function checkBackendHealth(
             stats: data.stats || localStats,
             gradioMounted: Boolean(data.gradioMounted),
             asrPipeline: data.asrPipeline,
+            baiduVisionConfigured: Boolean(data.baiduVisionConfigured),
           };
         }
       }
@@ -122,6 +124,7 @@ export async function checkBackendHealth(
           stats?: BackendHealthStatus['stats'];
           gradioMounted?: boolean;
           asrPipeline?: BackendHealthStatus['asrPipeline'];
+          baiduVisionConfigured?: boolean;
         };
         return {
           mode: 'fastapi',
@@ -132,6 +135,7 @@ export async function checkBackendHealth(
           stats: data.stats || localStats,
           gradioMounted: Boolean(data.gradioMounted),
           asrPipeline: data.asrPipeline,
+          baiduVisionConfigured: Boolean(data.baiduVisionConfigured),
         };
       }
       return {
@@ -246,6 +250,15 @@ export async function syncSettingsToFastapi(
         asrModel: settings.asrModel,
         vadModel: settings.vadModel,
         puncModel: settings.puncModel,
+        ...(settings.baiduApiKey !== undefined
+          ? { baiduApiKey: settings.baiduApiKey }
+          : {}),
+        ...(settings.baiduSecretKey !== undefined
+          ? { baiduSecretKey: settings.baiduSecretKey }
+          : {}),
+        ...(settings.baiduBearerToken !== undefined
+          ? { baiduBearerToken: settings.baiduBearerToken }
+          : {}),
         textStrongScore: settings.textStrongScore,
         textWeakScore: settings.textWeakScore,
         topK: settings.topK,

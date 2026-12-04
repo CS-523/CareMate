@@ -50,6 +50,24 @@ def _clip_history(history_text: str, max_chars: int = _MAX_HISTORY_CHARS) -> str
     return "\n".join(reversed(kept))
 
 
+def _history_to_messages(history_text: str) -> List[dict]:
+    """把 '用户：.../助手：...' 历史文本拆成标准的 OpenAI 多轮消息列表。"""
+    clipped = _clip_history(history_text)
+    if not clipped:
+        return []
+    msgs: List[dict] = []
+    for line in clipped.splitlines():
+        if line.startswith("用户："):
+            msgs.append({"role": "user", "content": line[3:].strip()})
+        elif line.startswith("助手："):
+            msgs.append({"role": "assistant", "content": line[3:].strip()})
+        elif msgs:
+            msgs[-1]["content"] = f"{msgs[-1]['content']}\n{line}".strip()
+        else:
+            msgs.append({"role": "user", "content": line.strip()})
+    return msgs
+
+
 def direct_answer(
     question: str,
     evidence: str,
@@ -66,7 +84,7 @@ def direct_answer(
     """
     llm = llm or ChatLLM(max_tokens=1024, timeout=120)
     system_parts = [
-        "你是养鱼养花智能养护助手。以下是系统从本地书籍知识库检索到的资料。"
+        "你是养鱼养花智能养护助手。以下是系统为当前这一轮问题检索到的资料。"
     ]
     if low_confidence:
         system_parts.append(
@@ -74,19 +92,28 @@ def direct_answer(
             "（例如物种/疾病不同），只有资料确实对症时才可以引用。\n"
             + evidence_integrity_rules(web_available=web_available)
         )
-    system_parts.append(
-        "请基于资料回答用户问题：给出可执行步骤，关键论断用括号标注书名来源；"
-        "资料中没有的内容不要编造。直接输出回答正文。"
-    )
+    if "【百度图像识别结果" in (evidence or ""):
+        system_parts.append(
+            "请基于本轮参考资料回答当前用户问题：给出可执行步骤，关键论断用括号标注书名或百科来源；"
+            "资料中包含【百度图像识别结果】时，请结合其高置信物种定种、完整百科资料与书籍资料综合判断，"
+            "不要仅因小模型视觉描述漏检微小特征而轻易推翻。资料中没有的内容不要编造。直接输出回答正文。"
+        )
+    else:
+        system_parts.append(
+            "请基于本轮参考资料回答当前用户问题：给出可执行步骤，关键论断用括号标注书名来源；"
+            "资料中没有的内容不要编造。直接输出回答正文。"
+        )
     system = "\n".join(system_parts)
+
     user_parts: List[str] = []
     clipped_history = _clip_history(history_text)
     if clipped_history:
         user_parts.append(
-            f"对话历史（供你理解上下文与指代，不要重复回答旧问题）：\n{clipped_history}"
+            "对话历史（仅作背景记忆与指代参考；若本轮上传了新图片或提出新对象，"
+            f"请勿把旧轮次的物种结论套用到本轮）：\n{clipped_history}"
         )
-    user_parts.append(f"参考资料：\n{evidence}")
-    user_parts.append(f"用户问题：{question}")
+    user_parts.append(f"【本轮最新检索与识图资料】（回答当前问题请以此为准）：\n{evidence}")
+    user_parts.append(f"【当前用户问题】：{question}")
     user = "\n\n".join(user_parts)
     for _ in range(2):
         raw = llm([

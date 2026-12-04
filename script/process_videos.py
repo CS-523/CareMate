@@ -305,6 +305,30 @@ def download_bilibili_audio_wav(
     return wav_path
 
 
+def _pick_asr_device(device: Optional[str] = None) -> str:
+    """选择离线 FunASR 推理设备：显式指定 > FUNASR_DEVICE > 最空闲 GPU > cpu。"""
+    import torch
+
+    if device:
+        return device
+    env_dev = os.getenv("FUNASR_DEVICE", "").strip()
+    if env_dev:
+        return env_dev
+    if not torch.cuda.is_available():
+        return "cpu"
+    if os.getenv("CUDA_VISIBLE_DEVICES", "").strip():
+        return "cuda:0"
+    try:
+        from src.embedding_client import _pick_freest_gpu
+
+        gpu = _pick_freest_gpu()
+        if gpu is not None and gpu < torch.cuda.device_count():
+            return f"cuda:{gpu}"
+    except Exception:
+        pass
+    return f"cuda:{max(0, torch.cuda.device_count() - 1)}"
+
+
 def transcribe_wav_with_funasr(
     wav_path: Path,
     *,
@@ -319,7 +343,7 @@ def transcribe_wav_with_funasr(
     import torch
     from funasr import AutoModel
 
-    target_device = device or ("cuda:0" if torch.cuda.is_available() else "cpu")
+    target_device = _pick_asr_device(device)
     asr_dir = _resolve_local_model_dir(models_root, asr_model_name)
     vad_dir = _resolve_local_model_dir(models_root, vad_model_name)
     punc_dir = _resolve_local_model_dir(models_root, punc_model_name)

@@ -13,7 +13,7 @@ import {
   ZoomIn,
 } from 'lucide-react';
 import { GRADIO_EXAMPLES, WORKBENCH_IMAGES } from '../data/seedData';
-import { streamCareMateChat } from '../services/caremateApi';
+import { isSafeHttpUrl, streamCareMateChat } from '../services/caremateApi';
 import {
   BilibiliSessionCredentials,
   CareDomain,
@@ -33,6 +33,35 @@ interface AgentWorkspaceProps {
   biliCreds: BilibiliSessionCredentials;
   onSaveAnswerToKb: (turn: ChatTurn, questionText: string) => void;
   onOpenBookUpload: () => void;
+  onInspectCitation?: (citation: string) => void;
+}
+
+const URL_TOKEN_RE = /(https?:\/\/[^\s)）\]]+)/g;
+
+function renderCitationContent(text: string): React.ReactNode {
+  const parts = text.split(URL_TOKEN_RE);
+  return parts.map((part, idx) => {
+    if (/^https?:\/\//.test(part) && isSafeHttpUrl(part)) {
+      let label = part;
+      try {
+        label = decodeURIComponent(part);
+      } catch {
+        label = part;
+      }
+      return (
+        <a
+          key={idx}
+          href={part}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="text-[#0F6B73] hover:underline break-all"
+        >
+          {label}
+        </a>
+      );
+    }
+    return <React.Fragment key={idx}>{part}</React.Fragment>;
+  });
 }
 
 export const AgentWorkspace: React.FC<AgentWorkspaceProps> = ({
@@ -42,11 +71,12 @@ export const AgentWorkspace: React.FC<AgentWorkspaceProps> = ({
   biliCreds,
   onSaveAnswerToKb,
   onOpenBookUpload,
+  onInspectCitation,
 }) => {
   const [turns, setTurns] = useState<ChatTurn[]>([]);
   const [input, setInput] = useState('');
   const [domain, setDomain] = useState<CareDomain>('auto');
-  const [allowWeb, setAllowWeb] = useState(false);
+  const [allowWeb, setAllowWeb] = useState(true);
   const [imagePreview, setImagePreview] = useState<string | null>(null);
   const [isStreaming, setIsStreaming] = useState(false);
   const [liveStatus, setLiveStatus] = useState('就绪 · 支持文字提问或上传病鱼/病花实拍图');
@@ -154,7 +184,11 @@ export const AgentWorkspace: React.FC<AgentWorkspaceProps> = ({
 
     const historyText = turns
       .slice(-6)
-      .map((t) => `${t.role === 'user' ? '用户' : '助手'}：${t.content.slice(0, 260)}`)
+      .map((t) => {
+        const prefix = t.role === 'user' ? '用户' : '助手';
+        const imgTag = t.role === 'user' && t.imagePreview ? '[附带图片] ' : '';
+        return `${prefix}：${imgTag}${t.content.slice(0, 200)}`;
+      })
       .join('\n');
 
     setTurns((prev) => [...prev, userTurn, placeholderAssistant]);
@@ -190,10 +224,10 @@ export const AgentWorkspace: React.FC<AgentWorkspaceProps> = ({
               prev.map((t) =>
                 t.id === assistantId
                   ? {
-                      ...t,
-                      statusSteps: [...(t.statusSteps || []), statusText],
-                      citations: citations.length > 0 ? citations : t.citations,
-                    }
+                    ...t,
+                    statusSteps: [...(t.statusSteps || []), statusText],
+                    citations: citations.length > 0 ? citations : t.citations,
+                  }
                   : t,
               ),
             );
@@ -212,14 +246,14 @@ export const AgentWorkspace: React.FC<AgentWorkspaceProps> = ({
               prev.map((t) =>
                 t.id === assistantId
                   ? {
-                      ...t,
-                      content: result.answer,
-                      citations: result.citations,
-                      displayImages: result.displayImages,
-                      safetyWarnings: result.safetyWarnings,
-                      routeMode: result.routeMode,
-                      topScore: result.topScore,
-                    }
+                    ...t,
+                    content: result.answer,
+                    citations: result.citations,
+                    displayImages: result.displayImages,
+                    safetyWarnings: result.safetyWarnings,
+                    routeMode: result.routeMode,
+                    topScore: result.topScore,
+                  }
                   : t,
               ),
             );
@@ -230,9 +264,9 @@ export const AgentWorkspace: React.FC<AgentWorkspaceProps> = ({
               prev.map((t) =>
                 t.id === assistantId
                   ? {
-                      ...t,
-                      content: `抱歉，处理请求时发生异常：\n\n\`${errMsg}\`\n\n请确认本地 FastAPI 后端已启动，或在「系统配置」中切换为内置预览模式重试。`,
-                    }
+                    ...t,
+                    content: `抱歉，处理请求时发生异常：\n\n\`${errMsg}\`\n\n请确认本地 FastAPI 后端已启动，或在「系统配置」中切换为内置预览模式重试。`,
+                  }
                   : t,
               ),
             );
@@ -247,9 +281,9 @@ export const AgentWorkspace: React.FC<AgentWorkspaceProps> = ({
           prev.map((t) =>
             t.id === assistantId
               ? {
-                  ...t,
-                  content: `抱歉，无法获取模型响应：\n\n\`${msg}\`\n\n请检查「系统配置」中的后端地址，或关闭 FastAPI 直连以使用内置预览模式。`,
-                }
+                ...t,
+                content: `抱歉，无法获取模型响应：\n\n\`${msg}\`\n\n请检查「系统配置」中的后端地址，或关闭 FastAPI 直连以使用内置预览模式。`,
+              }
               : t,
           ),
         );
@@ -514,7 +548,18 @@ export const AgentWorkspace: React.FC<AgentWorkspaceProps> = ({
                               className="text-xs text-[#435049] flex items-start gap-2"
                             >
                               <BookOpen className="w-3.5 h-3.5 text-[#1E4D3B] mt-0.5 shrink-0" />
-                              <span className="break-all">{c}</span>
+                              {!/https?:\/\//.test(c) && onInspectCitation ? (
+                                <button
+                                  type="button"
+                                  onClick={() => onInspectCitation(c)}
+                                  title="点击跳转至知识库查看原文/图鉴"
+                                  className="text-left text-[#1E4D3B] hover:underline break-all cursor-pointer"
+                                >
+                                  {c}
+                                </button>
+                              ) : (
+                                <span className="break-all">{renderCitationContent(c)}</span>
+                              )}
                             </li>
                           ))}
                         </ul>
@@ -646,11 +691,10 @@ export const AgentWorkspace: React.FC<AgentWorkspaceProps> = ({
                   key={opt.id}
                   type="button"
                   onClick={() => setDomain(opt.id)}
-                  className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                    domain === opt.id
-                      ? 'bg-white text-[#1B2420] shadow-xs'
-                      : 'text-[#5A6760] hover:text-[#1B2420]'
-                  }`}
+                  className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${domain === opt.id
+                    ? 'bg-white text-[#1B2420] shadow-xs'
+                    : 'text-[#5A6760] hover:text-[#1B2420]'
+                    }`}
                 >
                   {opt.label}
                 </button>
@@ -713,7 +757,18 @@ export const AgentWorkspace: React.FC<AgentWorkspaceProps> = ({
                   key={idx}
                   className="text-xs text-[#34403A] pb-1.5 border-b border-[#F3F0E8] last:border-b-0 break-all"
                 >
-                  {item}
+                  {!/https?:\/\//.test(item) && onInspectCitation ? (
+                    <button
+                      type="button"
+                      onClick={() => onInspectCitation(item)}
+                      title="点击跳转至知识库查看原文/图鉴"
+                      className="text-left text-[#1E4D3B] hover:underline break-all cursor-pointer"
+                    >
+                      {item}
+                    </button>
+                  ) : (
+                    renderCitationContent(item)
+                  )}
                 </li>
               ))}
             </ul>

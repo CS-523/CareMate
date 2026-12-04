@@ -20,6 +20,7 @@ import {
   checkBackendHealth,
   fetchFastapiKbItems,
   hasBiliCredentials,
+  syncSettingsToFastapi,
 } from './services/caremateApi';
 import {
   BackendHealthStatus,
@@ -64,6 +65,11 @@ export default function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [bookModalOpen, setBookModalOpen] = useState(false);
   const [biliModalOpen, setBiliModalOpen] = useState(false);
+  const [kbJumpTarget, setKbJumpTarget] = useState<{
+    query: string;
+    collection?: 'all' | 'text_chunks' | 'video_segments' | 'images' | 'crawled_notes';
+    nonce: number;
+  } | null>(null);
 
   const [kbItems, setKbItems] = useState<KnowledgeRecord[]>(() =>
     loadFromStorage<KnowledgeRecord[]>(LS_KB_KEY, SEED_KNOWLEDGE_ITEMS),
@@ -126,6 +132,13 @@ export default function App() {
     const status = await checkBackendHealth(activeSettings, kbItems);
     setHealth(status);
     if (status.mode === 'fastapi' && status.connected) {
+      if (
+        !status.baiduVisionConfigured &&
+        ((activeSettings.baiduApiKey && activeSettings.baiduSecretKey) ||
+          activeSettings.baiduBearerToken)
+      ) {
+        await syncSettingsToFastapi(activeSettings, status.sameOriginFastapi);
+      }
       const remoteItems = await fetchFastapiKbItems(activeSettings, status.sameOriginFastapi);
       if (remoteItems && remoteItems.length > 0) {
         setKbItems((prev) => {
@@ -219,6 +232,33 @@ export default function App() {
   const activeNav = NAV_ITEMS.find((n) => n.id === activeTab) || NAV_ITEMS[0];
   const credsActive = hasBiliCredentials(biliCreds);
 
+  const handleInspectCitation = (citation: string) => {
+    const imgMatch = citation.match(/《([^》]+)》图片\s*·\s*第\s*(\d+)\s*页/);
+    if (imgMatch) {
+      const shortBook = imgMatch[1].split(/[_\s]/)[0].trim();
+      setKbJumpTarget({
+        query: `${shortBook} 第 ${imgMatch[2]} 页`.trim(),
+        collection: 'images',
+        nonce: Date.now(),
+      });
+      setActiveTab('kb');
+      return;
+    }
+    const clean = citation.replace(/[《》]/g, ' ').trim();
+    const parts = clean.split('>');
+    const lastSeg = parts[parts.length - 1]
+      .split('·')[0]
+      .replace(/^\d+[\s、.]*/, '')
+      .replace(/[?？]+$/, '')
+      .trim();
+    setKbJumpTarget({
+      query: lastSeg || clean,
+      collection: 'text_chunks',
+      nonce: Date.now(),
+    });
+    setActiveTab('kb');
+  };
+
   return (
     <div className="min-h-screen flex bg-[#F7F5F0] text-[#1B2420]">
       {/* Desktop Sidebar (256px) */}
@@ -243,7 +283,34 @@ export default function App() {
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const isActive = activeTab === item.id;
-            return (
+            const handleInspectCitation = (citation: string) => {
+    const imgMatch = citation.match(/《([^》]+)》图片\s*·\s*第\s*(\d+)\s*页/);
+    if (imgMatch) {
+      const shortBook = imgMatch[1].split(/[_\s]/)[0].trim();
+      setKbJumpTarget({
+        query: `${shortBook} 第 ${imgMatch[2]} 页`.trim(),
+        collection: 'images',
+        nonce: Date.now(),
+      });
+      setActiveTab('kb');
+      return;
+    }
+    const clean = citation.replace(/[《》]/g, ' ').trim();
+    const parts = clean.split('>');
+    const lastSeg = parts[parts.length - 1]
+      .split('·')[0]
+      .replace(/^\d+[\s、.]*/, '')
+      .replace(/[?？]+$/, '')
+      .trim();
+    setKbJumpTarget({
+      query: lastSeg || clean,
+      collection: 'text_chunks',
+      nonce: Date.now(),
+    });
+    setActiveTab('kb');
+  };
+
+  return (
               <button
                 key={item.id}
                 type="button"
@@ -314,7 +381,34 @@ export default function App() {
               {NAV_ITEMS.map((item) => {
                 const Icon = item.icon;
                 const isActive = activeTab === item.id;
-                return (
+                const handleInspectCitation = (citation: string) => {
+    const imgMatch = citation.match(/《([^》]+)》图片\s*·\s*第\s*(\d+)\s*页/);
+    if (imgMatch) {
+      const shortBook = imgMatch[1].split(/[_\s]/)[0].trim();
+      setKbJumpTarget({
+        query: `${shortBook} 第 ${imgMatch[2]} 页`.trim(),
+        collection: 'images',
+        nonce: Date.now(),
+      });
+      setActiveTab('kb');
+      return;
+    }
+    const clean = citation.replace(/[《》]/g, ' ').trim();
+    const parts = clean.split('>');
+    const lastSeg = parts[parts.length - 1]
+      .split('·')[0]
+      .replace(/^\d+[\s、.]*/, '')
+      .replace(/[?？]+$/, '')
+      .trim();
+    setKbJumpTarget({
+      query: lastSeg || clean,
+      collection: 'text_chunks',
+      nonce: Date.now(),
+    });
+    setActiveTab('kb');
+  };
+
+  return (
                   <button
                     key={item.id}
                     type="button"
@@ -414,7 +508,7 @@ export default function App() {
 
         {/* Active Workspace View */}
         <main className="flex-1 p-4 sm:p-6 max-w-[1440px] w-full mx-auto">
-          {activeTab === 'agent' && (
+          <div className={activeTab === 'agent' ? 'block' : 'hidden'}>
             <AgentWorkspace
               settings={settings}
               sameOriginFastapi={health.sameOriginFastapi}
@@ -422,8 +516,9 @@ export default function App() {
               biliCreds={biliCreds}
               onSaveAnswerToKb={handleSaveAnswerToKb}
               onOpenBookUpload={() => setBookModalOpen(true)}
+              onInspectCitation={handleInspectCitation}
             />
-          )}
+          </div>
 
           {activeTab === 'explore' && (
             <ExploreHub
@@ -444,6 +539,7 @@ export default function App() {
               settings={settings}
               sameOriginFastapi={health.sameOriginFastapi}
               isFastapiConnected={health.mode === 'fastapi' && health.connected}
+              jumpTarget={kbJumpTarget}
               onToggleEnabled={handleToggleKbEnabled}
               onDeleteItem={handleDeleteKbItem}
               onOpenBookUpload={() => setBookModalOpen(true)}
