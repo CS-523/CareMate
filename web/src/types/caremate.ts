@@ -107,6 +107,10 @@ export interface CareMateSettings {
   embeddingEndpoint: string;
   embeddingModel: string;
   clipModel: string;
+  asrModelsRoot: string;
+  asrModel: string;
+  vadModel: string;
+  puncModel: string;
   textStrongScore: number;
   textWeakScore: number;
   topK: number;
@@ -128,6 +132,17 @@ export interface BilibiliSessionCredentials {
   rawCookie: string;
 }
 
+export interface AsrPipelineStatus {
+  ready: boolean;
+  modelsRoot: string;
+  components: Array<{
+    key: string;
+    label: string;
+    modelId: string;
+    ready: boolean;
+  }>;
+}
+
 export interface BackendHealthStatus {
   mode: 'fastapi' | 'preview';
   connected: boolean;
@@ -141,4 +156,5 @@ export interface BackendHealthStatus {
   };
   gradioMounted?: boolean;
   sameOriginFastapi?: boolean;
+  asrPipeline?: AsrPipelineStatus;
 }

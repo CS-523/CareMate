@@ -2,8 +2,6 @@ import React, { useState } from 'react';
 import {
   Check,
   Code2,
-  Copy,
-  Download,
   KeyRound,
   Loader2,
   RefreshCw,
@@ -11,11 +9,6 @@ import {
   Save,
   Server,
 } from 'lucide-react';
-import {
-  FASTAPI_BRIDGE_CODE,
-  FASTAPI_BRIDGE_FILENAME,
-  MERGE_STEPS_GUIDE,
-} from '../data/fastapiBridgeScript';
 import { DEFAULT_SETTINGS } from '../data/seedData';
 import {
   hasBiliCredentials,
@@ -51,14 +44,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [feedback, setFeedback] = useState('');
-  const [copiedCode, setCopiedCode] = useState(false);
-  const [showBridgeCode, setShowBridgeCode] = useState(false);
 
   const handleSave = async () => {
     setSaving(true);
     setFeedback('');
     onUpdateSettings(draft);
     const res = await syncSettingsToFastapi(draft, health.sameOriginFastapi);
+    await onTestHealth(draft);
     setFeedback(res.message);
     setSaving(false);
   };
@@ -74,28 +66,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     onUpdateSettings(draft);
     await onTestHealth(draft);
     setTesting(false);
-  };
-
-  const handleCopyBridge = async () => {
-    try {
-      await navigator.clipboard.writeText(FASTAPI_BRIDGE_CODE);
-      setCopiedCode(true);
-      window.setTimeout(() => setCopiedCode(false), 2400);
-    } catch {
-      setFeedback('复制失败，请点击「下载 fastapi_server.py」按钮保存文件。');
-    }
-  };
-
-  const handleDownloadBridge = () => {
-    const blob = new Blob([FASTAPI_BRIDGE_CODE], { type: 'text/x-python;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'fastapi_server.py';
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
   };
 
   const toggleCrawler = (id: CareMateSettings['crawlers'][number]['id']) => {
@@ -257,61 +227,22 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           {health.gradioMounted && ' · 同时检测到原有 /gradio 调试入口已挂载共存。'}
         </p>
 
-        {/* Drop-in FastAPI Bridge Script Panel */}
-        <div className="pt-3 border-t border-[#EFECE5] space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5">
-              <Code2 className="w-4 h-4 text-[#1E4D3B]" />
-              <span className="text-xs font-semibold text-[#1B2420]">
-                CS-523/CareMate 专用 FastAPI 桥接脚本（{FASTAPI_BRIDGE_FILENAME}）
-              </span>
-              <HelpTooltip
-                title="FastAPI 后端服务脚本"
-                description="仓库已内置 script/fastapi_server.py，默认同时提供 /api/* 后端接口与 web/dist 静态前端托管，只需执行 uvicorn script.fastapi_server:app --host 0.0.0.0 --port 7861 即可一键启动。"
-                recommended="uvicorn script.fastapi_server:app --host 0.0.0.0 --port 7861"
-              />
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setShowBridgeCode((prev) => !prev)}
-                className="px-2.5 py-1 text-xs font-medium text-[#0F6B73] hover:underline"
-              >
-                {showBridgeCode ? '收起代码' : '展开查看代码'}
-              </button>
-              <button
-                type="button"
-                onClick={handleCopyBridge}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-[#1B2420] border border-[#D8D1C4] rounded-md hover:bg-[#EFECE5]"
-              >
-                {copiedCode ? <Check className="w-3.5 h-3.5 text-[#15803D]" /> : <Copy className="w-3.5 h-3.5" />}
-                <span>{copiedCode ? '已复制' : '复制代码'}</span>
-              </button>
-              <button
-                type="button"
-                onClick={handleDownloadBridge}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-white bg-[#0F6B73] rounded-md hover:bg-[#0B555C]"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>下载 .py</span>
-              </button>
-            </div>
+        {/* FastAPI Backend Launch Guide */}
+        <div className="pt-3 border-t border-[#EFECE5] space-y-2.5">
+          <div className="flex items-center gap-1.5">
+            <Code2 className="w-4 h-4 text-[#1E4D3B]" />
+            <span className="text-xs font-semibold text-[#1B2420]">
+              FastAPI 后端启动命令（script/fastapi_server.py）
+            </span>
+            <HelpTooltip
+              title="FastAPI 后端服务脚本"
+              description="仓库已内置 script/fastapi_server.py，默认同时提供 /api/* 后端接口与 web/dist 静态前端托管，只需执行 uvicorn script.fastapi_server:app --host 0.0.0.0 --port 7861 即可一键启动。"
+              recommended="uvicorn script.fastapi_server:app --host 0.0.0.0 --port 7861"
+            />
           </div>
-
-          <div className="p-3.5 rounded-lg bg-[#FAF9F5] border border-[#E2DDD3] space-y-2">
-            <p className="text-xs font-semibold text-[#1B2420]">
-              合并到您本地 CS-523/CareMate 仓库并单端口启动步骤（合并后自动识别同源后端，无需手动填地址）：
-            </p>
-            <pre className="p-3 rounded bg-[#1B2420] text-[#E6ECE8] text-[11px] font-mono overflow-x-auto leading-relaxed">
-              <code>{MERGE_STEPS_GUIDE}</code>
-            </pre>
-          </div>
-
-          {showBridgeCode && (
-            <pre className="p-4 rounded-lg bg-[#1B2420] text-[#E6ECE8] text-[11.5px] font-mono overflow-x-auto max-h-80 leading-relaxed">
-              <code>{FASTAPI_BRIDGE_CODE}</code>
-            </pre>
-          )}
+          <pre className="p-3 rounded-lg bg-[#1B2420] text-[#E6ECE8] text-[11px] font-mono overflow-x-auto leading-relaxed">
+            <code>{`# 1. 若修改过前端代码，先重新构建静态产物\ncd web && npm run build && cd ..\n\n# 2. 单命令启动前后端（http://localhost:7861）\nuvicorn script.fastapi_server:app --host 0.0.0.0 --port 7861\n\n# 可选：同时挂载原 /gradio 调试页\nCAREMATE_MOUNT_GRADIO=1 uvicorn script.fastapi_server:app --host 0.0.0.0 --port 7861`}</code>
+          </pre>
         </div>
       </section>
 
@@ -434,6 +365,116 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               type="text"
               value={draft.clipModel}
               onChange={(e) => setDraft({ ...draft, clipModel: e.target.value })}
+              className="w-full rounded-lg border border-[#D8D1C4] bg-white px-3 py-2 text-xs font-mono text-[#1B2420] focus:outline-none focus:border-[#1E4D3B]"
+            />
+          </div>
+        </div>
+
+        {/* Offline FunASR Pipeline Status */}
+        <div className="pt-3 border-t border-[#EFECE5] space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <span className="text-xs font-semibold text-[#1B2420]">
+                离线视频语音转写组件（FunASR 标准三件套 · 无 CC 字幕自动兜底）
+              </span>
+              <HelpTooltip
+                title="离线 FunASR 语音转写流水线"
+                description="当 B站视频无 CC 字幕或仅含极短片头字幕时，script/process_videos.py 会自动下载音轨转为 16kHz 单声道 WAV，并调用本地离线 Paraformer + FSMN-VAD + CT-Punc 生成句级时间戳字幕。"
+                recommended="本地完全离线运行（默认 FP32，V100 显存约 2~3GB）"
+              />
+            </div>
+            <span
+              className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
+                health.asrPipeline?.ready
+                  ? 'bg-[#EEF6F1] text-[#15803D] border border-[#BFD9C9]'
+                  : 'bg-[#FAF9F6] text-[#5A6760] border border-[#E2DDD3]'
+              }`}
+            >
+              {health.asrPipeline
+                ? health.asrPipeline.ready
+                  ? '3 个离线组件均已就绪'
+                  : '部分本地模型未就绪'
+                : '需连接 FastAPI 查看本地状态'}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            {(
+              [
+                {
+                  key: 'asr',
+                  field: 'asrModel',
+                  label: '主 ASR 模型（Paraformer-large）',
+                  placeholder: 'iic--speech_seaco_paraformer_large_asr_nat-zh-cn-16k-common-vocab8404-pytorch',
+                },
+                {
+                  key: 'vad',
+                  field: 'vadModel',
+                  label: '语音切分（FSMN-VAD）',
+                  placeholder: 'iic--speech_fsmn_vad_zh-cn-16k-common-pytorch',
+                },
+                {
+                  key: 'punc',
+                  field: 'puncModel',
+                  label: '标点与时间戳恢复（CT-Punc）',
+                  placeholder: 'iic--punc_ct-transformer_cn-en-common-vocab471067-large',
+                },
+              ] as const
+            ).map((item) => {
+              const compStatus = health.asrPipeline?.components.find(
+                (c) => c.key === item.key,
+              );
+              return (
+                <div
+                  key={item.key}
+                  className="p-3 rounded-lg border border-[#E2DDD3] bg-[#FAF9F6] space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-xs font-semibold text-[#1B2420] truncate">
+                      {item.label}
+                    </label>
+                    {compStatus && (
+                      <span
+                        className={`text-[10px] font-medium shrink-0 ${
+                          compStatus.ready ? 'text-[#15803D]' : 'text-[#B45309]'
+                        }`}
+                      >
+                        {compStatus.ready ? '已加载目录' : '缺失'}
+                      </span>
+                    )}
+                  </div>
+                  <input
+                    type="text"
+                    value={draft[item.field] ?? ''}
+                    onChange={(e) =>
+                      setDraft({ ...draft, [item.field]: e.target.value })
+                    }
+                    placeholder={item.placeholder}
+                    className="w-full rounded-md border border-[#D8D1C4] bg-white px-2.5 py-1.5 text-[11px] font-mono text-[#1B2420] focus:outline-none focus:border-[#1E4D3B]"
+                  />
+                </div>
+              );
+            })}
+          </div>
+
+          <div>
+            <div className="flex items-center gap-1.5 mb-1">
+              <label className="text-xs font-semibold text-[#1B2420]">
+                离线语音模型根目录（ModelScope 本地缓存目录）
+              </label>
+              <HelpTooltip
+                title="离线 FunASR 模型根目录"
+                description="存放 Paraformer / FSMN-VAD / CT-Punc 的本地根目录；上方 3 个模型框可填该目录下的子文件夹名（或直接填完整绝对路径）。修改后点击「保存并同步配置」即可实时校验并生效。"
+                recommended="/remote-home/sunxiaoting/ybkong/cache/modelscope/models"
+              />
+            </div>
+            <input
+              type="text"
+              value={draft.asrModelsRoot ?? ''}
+              onChange={(e) =>
+                setDraft({ ...draft, asrModelsRoot: e.target.value })
+              }
+              placeholder="/remote-home/sunxiaoting/ybkong/cache/modelscope/models"
               className="w-full rounded-lg border border-[#D8D1C4] bg-white px-3 py-2 text-xs font-mono text-[#1B2420] focus:outline-none focus:border-[#1E4D3B]"
             />
           </div>

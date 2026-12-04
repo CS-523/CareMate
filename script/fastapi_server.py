@@ -84,6 +84,10 @@ RUNTIME_SETTINGS: Dict[str, Any] = {
     "embeddingEndpoint": "http://localhost:8002/v1",
     "embeddingModel": "Qwen3-Embedding-0.6B",
     "clipModel": "Chinese-CLIP-ViT-L/14",
+    "asrModelsRoot": "/remote-home/sunxiaoting/ybkong/cache/modelscope/models",
+    "asrModel": "iic--speech_seaco_paraformer_large_asr_nat-zh-cn-16k-common-vocab8404-pytorch",
+    "vadModel": "iic--speech_fsmn_vad_zh-cn-16k-common-pytorch",
+    "puncModel": "iic--punc_ct-transformer_cn-en-common-vocab471067-large",
     "textStrongScore": 0.75,
     "textWeakScore": 0.55,
     "topK": 5,
@@ -233,6 +237,46 @@ def health() -> Dict[str, Any]:
     except Exception:
         pass
 
+    asr_pipeline: Dict[str, Any] = {"ready": False, "modelsRoot": "", "components": []}
+    try:
+        from script.process_videos import (
+            DEFAULT_MODELSCOPE_MODELS_DIR,
+            _FUNASR_MODEL_DIRS,
+            _resolve_local_model_dir,
+        )
+
+        models_root = Path(
+            str(RUNTIME_SETTINGS.get("asrModelsRoot") or DEFAULT_MODELSCOPE_MODELS_DIR)
+        )
+        comps = []
+        all_ready = True
+        for role_key, role_label, setting_key, default_folder in [
+            ("asr", "主 ASR 模型（Paraformer-large）", "asrModel", _FUNASR_MODEL_DIRS["asr"]),
+            ("vad", "语音切分（FSMN-VAD）", "vadModel", _FUNASR_MODEL_DIRS["vad"]),
+            ("punc", "标点与时间戳恢复（CT-Punc）", "puncModel", _FUNASR_MODEL_DIRS["punc"]),
+        ]:
+            model_val = str(RUNTIME_SETTINGS.get(setting_key) or default_folder)
+            try:
+                resolved = _resolve_local_model_dir(models_root, model_val)
+                exists = Path(resolved).is_dir()
+            except Exception:
+                exists = False
+            if not exists:
+                all_ready = False
+            comps.append({
+                "key": role_key,
+                "label": role_label,
+                "modelId": model_val,
+                "ready": exists,
+            })
+        asr_pipeline = {
+            "ready": all_ready,
+            "modelsRoot": str(models_root),
+            "components": comps,
+        }
+    except Exception:
+        pass
+
     return {
         "ok": True,
         "mode": "fastapi",
@@ -241,6 +285,7 @@ def health() -> Dict[str, Any]:
         "webDistMounted": WEB_DIST_MOUNTED,
         "stats": stats,
         "settings": RUNTIME_SETTINGS,
+        "asrPipeline": asr_pipeline,
     }
 
 
@@ -262,9 +307,19 @@ def update_settings(payload: Dict[str, Any]) -> Dict[str, Any]:
             rag_evidence.TEXT_STRONG_SCORE = strong
         if "textWeakScore" in payload:
             rag_retriever.TEXT_WEAK_SCORE = float(payload["textWeakScore"])
+        if "topK" in payload:
+            rag_evidence.DEFAULT_TEXT_TOP_K = max(1, min(15, int(payload["topK"])))
         if "maxIterations" in payload:
             max_iter = max(1, min(20, int(payload["maxIterations"])))
             RUNTIME._react.max_iterations = max_iter
+        if "embeddingEndpoint" in payload or "embeddingModel" in payload:
+            emb_endpoint = str(RUNTIME_SETTINGS.get("embeddingEndpoint") or "http://localhost:8002/v1").strip()
+            emb_model = str(RUNTIME_SETTINGS.get("embeddingModel") or "Qwen3-Embedding-0.6B").strip()
+            if emb_endpoint:
+                os.environ["EMBEDDING_BASE_URL"] = emb_endpoint
+            if emb_model:
+                os.environ["EMBEDDING_MODEL"] = emb_model
+            rag_retriever.RAGRetriever.shared()._text_embedder = None
         if "llmModel" in payload or "llmEndpoint" in payload:
             llm_model = str(RUNTIME_SETTINGS.get("llmModel") or "Qwen3-VL-4B-Instruct").strip()
             llm_endpoint = str(RUNTIME_SETTINGS.get("llmEndpoint") or "http://localhost:8001/v1").strip()
@@ -283,96 +338,219 @@ def update_settings(payload: Dict[str, Any]) -> Dict[str, Any]:
             llm_endpoint = str(payload["llmEndpoint"] or "").strip()
             if llm_endpoint:
                 os.environ["VLM_DESCRIBE_BASE_URL"] = llm_endpoint
+        if "asrModelsRoot" in payload:
+            asr_root = str(payload["asrModelsRoot"] or "").strip()
+            if asr_root:
+                os.environ["MODELSCOPE_CACHE_MODELS"] = asr_root
     except Exception as exc:
         logger.warning("同步运行时参数失败: %s", exc)
     return {"ok": True, "settings": RUNTIME_SETTINGS}
 
 
+def _format_kb_record(col_key: str, rid: str, doc: Any, meta: Any) -> Dict[str, Any]:
+    m = meta or {}
+    dom = m.get("domain") if m.get("domain") in ("fish", "flower") else "fish"
+    if col_key == "text_chunks":
+        is_web = m.get("source_type") == "web"
+        book = m.get("book") or m.get("source") or ("网页笔记" if is_web else "本地书籍")
+        chap = m.get("chapter_path") or ""
+        pages = m.get("pages") or ""
+        return {
+            "id": str(rid),
+            "collection": "crawled_notes" if is_web else "text_chunks",
+            "domain": dom,
+            "title": (
+                f"{book}{(' · ' + chap) if chap else ''}"
+                if is_web
+                else f"《{book}》{(' · ' + chap) if chap else ''}"
+            ),
+            "sourceLabel": f"Chroma {'网页笔记' if is_web else 'text_chunks'} · {m.get('parse_backend') or ('web' if is_web else 'book')}",
+            "citation": (
+                f"{book} · {m.get('url') or ''}".strip(" ·")
+                if is_web
+                else f"《{book}》{('· ' + chap) if chap else ''}{(' · 第 ' + str(pages) + ' 页') if pages else ''}"
+            ),
+            "url": m.get("url") or "",
+            "content": str(doc or ""),
+            "chunkTokens": int(m.get("token_est") or 0) or None,
+            "enabled": True,
+            "createdAt": "Chroma 已入库",
+        }
+    if col_key == "video_segments":
+        title = m.get("title") or m.get("bvid") or "教学视频分段"
+        ts = m.get("timestamp") or ""
+        return {
+            "id": str(rid),
+            "collection": "video_segments",
+            "domain": dom,
+            "title": f"{title}{('（' + ts + '）') if ts else ''}",
+            "sourceLabel": f"B站视频分段 · {m.get('uploader') or 'video_segments'}",
+            "citation": f"B站 {m.get('bvid') or ''} · {ts}",
+            "bvid": m.get("bvid") or "",
+            "timestampRange": ts,
+            "url": m.get("url") or "",
+            "content": str(doc or ""),
+            "enabled": True,
+            "createdAt": "Chroma 已入库",
+        }
+    caption = m.get("caption") or "书籍图鉴"
+    book = m.get("source_book") or "专业图鉴"
+    resolved_img = _resolve_image_path(m) or str(m.get("file") or "")
+    return {
+        "id": str(rid),
+        "collection": "images",
+        "domain": dom,
+        "title": caption,
+        "sourceLabel": "书籍图鉴 · Chroma images",
+        "citation": f"《{book}》· 第 {m.get('page') or '?'} 页",
+        "imageUrl": _book_image_url(resolved_img),
+        "content": str(m.get("context") or caption),
+        "enabled": True,
+        "createdAt": "Chroma 已入库",
+    }
+
+
 @app.get("/api/kb/items")
-def list_kb_items(limit: int = Query(default=60, ge=1, le=200)) -> Dict[str, Any]:
-    """从 Chroma 向量库读取书籍/网页文本块、书籍图鉴与视频分段供前端知识库展示。"""
+def list_kb_items(
+    collection: str = Query(default="all"),
+    domain: str = Query(default="auto"),
+    q: str = Query(default=""),
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=30, ge=1, le=200),
+) -> Dict[str, Any]:
+    """从 Chroma 向量库分页/检索书籍文本块、书籍图鉴、视频分段与网页笔记。"""
     records: List[Dict[str, Any]] = []
+    total = 0
+    query_text = q.strip().lower()
+    dom_filter = domain if domain in ("fish", "flower") else None
+
     try:
         from src import vector_store as vs
 
         client = vs.get_client()
-        per_col = max(10, limit // 3)
-
-        for col_name, col_key in [
+        col_specs = [
             (vs.TEXT_COLLECTION, "text_chunks"),
             (vs.VIDEO_COLLECTION, "video_segments"),
             (vs.IMAGE_COLLECTION, "images"),
-        ]:
+        ]
+        if collection == "crawled_notes":
+            col_specs = [(vs.TEXT_COLLECTION, "text_chunks")]
+        elif collection in ("text_chunks", "video_segments", "images"):
+            col_specs = [(c_name, c_key) for c_name, c_key in col_specs if c_key == collection]
+
+        def _build_where(c_key: str) -> Optional[Dict[str, Any]]:
+            clauses: List[Dict[str, Any]] = []
+            if dom_filter:
+                clauses.append({"domain": dom_filter})
+            if c_key == "text_chunks" and collection == "crawled_notes":
+                clauses.append({"source_type": "web"})
+            if not clauses:
+                return None
+            return clauses[0] if len(clauses) == 1 else {"$and": clauses}
+
+        if query_text:
+            matched: List[Dict[str, Any]] = []
+            for col_name, col_key in col_specs:
+                try:
+                    col = client.get_collection(col_name)
+                    where = _build_where(col_key)
+                    got = (
+                        col.get(where=where, include=["documents", "metadatas"])
+                        if where
+                        else col.get(include=["documents", "metadatas"])
+                    )
+                    for rid, doc, meta in zip(
+                        got.get("ids") or [],
+                        got.get("documents") or [],
+                        got.get("metadatas") or [],
+                    ):
+                        rec = _format_kb_record(col_key, str(rid), doc, meta)
+                        if collection == "text_chunks" and rec["collection"] != "text_chunks":
+                            continue
+                        hay = f"{rec.get('title', '')} {rec.get('citation', '')} {rec.get('content', '')} {rec.get('sourceLabel', '')}".lower()
+                        if query_text in hay:
+                            matched.append(rec)
+                except Exception:
+                    continue
+            total = len(matched)
+            records = matched[offset : offset + limit]
+        elif len(col_specs) == 1:
+            col_name, col_key = col_specs[0]
             try:
                 col = client.get_collection(col_name)
-                got = col.get(limit=per_col, include=["documents", "metadatas"])
-                ids = got.get("ids") or []
-                docs = got.get("documents") or []
-                metas = got.get("metadatas") or []
-                for rid, doc, meta in zip(ids, docs, metas):
-                    m = meta or {}
-                    dom = m.get("domain") if m.get("domain") in ("fish", "flower") else "fish"
-                    if col_key == "text_chunks":
-                        is_web = m.get("source_type") == "web"
-                        book = m.get("book") or m.get("source") or ("网页笔记" if is_web else "本地书籍")
-                        chap = m.get("chapter_path") or ""
-                        pages = m.get("pages") or ""
-                        records.append({
-                            "id": str(rid),
-                            "collection": "crawled_notes" if is_web else "text_chunks",
-                            "domain": dom,
-                            "title": f"{book}{(' · ' + chap) if chap else ''}" if is_web else f"《{book}》{(' · ' + chap) if chap else ''}",
-                            "sourceLabel": f"Chroma {'网页笔记' if is_web else 'text_chunks'} · {m.get('parse_backend') or ('web' if is_web else 'book')}",
-                            "citation": (
-                                f"{book} · {m.get('url') or ''}".strip(" ·")
-                                if is_web
-                                else f"《{book}》{('· ' + chap) if chap else ''}{(' · 第 ' + str(pages) + ' 页') if pages else ''}"
-                            ),
-                            "url": m.get("url") or "",
-                            "content": str(doc or ""),
-                            "chunkTokens": int(m.get("token_est") or 0) or None,
-                            "enabled": True,
-                            "createdAt": "Chroma 已入库",
-                        })
-                    elif col_key == "video_segments":
-                        title = m.get("title") or m.get("bvid") or "教学视频分段"
-                        ts = m.get("timestamp") or ""
-                        records.append({
-                            "id": str(rid),
-                            "collection": "video_segments",
-                            "domain": dom,
-                            "title": f"{title}{('（' + ts + '）') if ts else ''}",
-                            "sourceLabel": f"B站视频分段 · {m.get('uploader') or 'video_segments'}",
-                            "citation": f"B站 {m.get('bvid') or ''} · {ts}",
-                            "bvid": m.get("bvid") or "",
-                            "timestampRange": ts,
-                            "url": m.get("url") or "",
-                            "content": str(doc or ""),
-                            "enabled": True,
-                            "createdAt": "Chroma 已入库",
-                        })
-                    else:
-                        caption = m.get("caption") or "书籍图鉴"
-                        book = m.get("source_book") or "专业图鉴"
-                        resolved_img = _resolve_image_path(m) or str(m.get("file") or "")
-                        records.append({
-                            "id": str(rid),
-                            "collection": "images",
-                            "domain": dom,
-                            "title": caption,
-                            "sourceLabel": "书籍图鉴 · Chroma images",
-                            "citation": f"《{book}》· 第 {m.get('page') or '?'} 页",
-                            "imageUrl": _book_image_url(resolved_img),
-                            "content": str(m.get("context") or caption),
-                            "enabled": True,
-                            "createdAt": "Chroma 已入库",
-                        })
+                where = _build_where(col_key)
+                if where:
+                    total = len((col.get(where=where, include=[]) or {}).get("ids") or [])
+                    got = col.get(
+                        where=where,
+                        limit=limit,
+                        offset=offset,
+                        include=["documents", "metadatas"],
+                    )
+                else:
+                    total = col.count()
+                    got = col.get(
+                        limit=limit,
+                        offset=offset,
+                        include=["documents", "metadatas"],
+                    )
+                for rid, doc, meta in zip(
+                    got.get("ids") or [],
+                    got.get("documents") or [],
+                    got.get("metadatas") or [],
+                ):
+                    records.append(_format_kb_record(col_key, str(rid), doc, meta))
             except Exception as exc:
                 logger.warning("读取 collection %s 失败: %s", col_name, exc)
-                continue
+        else:
+            # collection == "all"：均衡返回各集合与领域，并计算真实总条数
+            per_col = max(6, limit // len(col_specs))
+            for col_name, col_key in col_specs:
+                try:
+                    col = client.get_collection(col_name)
+                    where = _build_where(col_key)
+                    if where:
+                        total += len((col.get(where=where, include=[]) or {}).get("ids") or [])
+                        got = col.get(
+                            where=where,
+                            limit=per_col,
+                            offset=offset,
+                            include=["documents", "metadatas"],
+                        )
+                        ids = got.get("ids") or []
+                        docs = got.get("documents") or []
+                        metas = got.get("metadatas") or []
+                    else:
+                        total += col.count()
+                        per_dom = max(3, per_col // 2)
+                        ids, docs, metas = [], [], []
+                        for dom_val in ("fish", "flower"):
+                            try:
+                                part = col.get(
+                                    where={"domain": dom_val},
+                                    limit=per_dom,
+                                    offset=offset,
+                                    include=["documents", "metadatas"],
+                                )
+                                ids.extend(part.get("ids") or [])
+                                docs.extend(part.get("documents") or [])
+                                metas.extend(part.get("metadatas") or [])
+                            except Exception:
+                                pass
+                    for rid, doc, meta in zip(ids, docs, metas):
+                        records.append(_format_kb_record(col_key, str(rid), doc, meta))
+                except Exception:
+                    continue
     except Exception as exc:
         logger.warning("读取 Chroma 知识库失败: %s", exc)
-    return {"items": records}
+
+    return {
+        "items": records,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "hasMore": offset + len(records) < total,
+    }
 
 
 @app.post("/api/chat/stream")
@@ -501,12 +679,37 @@ def bilibili_video_detail(
 ) -> Dict[str, Any]:
     if not re.fullmatch(r"BV[0-9A-Za-z]{10}", bvid):
         raise HTTPException(status_code=400, detail="无效的 BV 号格式")
-    from script.process_videos import format_mmss, segment_subtitles
+    from script.process_videos import (
+        format_mmss,
+        has_meaningful_subtitles,
+        segment_subtitles,
+        transcribe_bilibili_with_funasr,
+    )
 
+    cookie = _sanitize_cookie(x_bili_cookie)
     try:
-        info = _fetch_bilibili_info_with_cookie(bvid, cookie=x_bili_cookie or "")
+        info = _fetch_bilibili_info_with_cookie(bvid, cookie=cookie)
+        subs = info["subtitles"]
+        used_asr = False
+        if not has_meaningful_subtitles(subs):
+            try:
+                asr_subs = transcribe_bilibili_with_funasr(
+                    bvid,
+                    cookie=cookie,
+                    models_root=Path(str(RUNTIME_SETTINGS.get("asrModelsRoot") or "")),
+                    asr_model_name=str(RUNTIME_SETTINGS.get("asrModel") or ""),
+                    vad_model_name=str(RUNTIME_SETTINGS.get("vadModel") or ""),
+                    punc_model_name=str(RUNTIME_SETTINGS.get("puncModel") or ""),
+                    release_vram=True,
+                )
+                if asr_subs:
+                    subs = asr_subs
+                    used_asr = True
+            except Exception as exc:
+                logger.warning("离线 FunASR 转写 %s 失败，回退原字幕: %s", bvid, exc)
+
         raw_segs = segment_subtitles(
-            info["subtitles"],
+            subs,
             bvid=info["bvid"],
             title=info["title"],
             domain="fish",
@@ -526,6 +729,7 @@ def bilibili_video_detail(
             }
             for s in raw_segs
         ]
+        source_label = "离线 FunASR 语音转写" if used_asr else "B站 CC 字幕"
         return {
             "bvid": info["bvid"],
             "title": info["title"],
@@ -534,8 +738,8 @@ def bilibili_video_detail(
             "durationLabel": format_mmss(info["duration"]),
             "playCount": "",
             "url": info["url"],
-            "subtitleCount": len(info["subtitles"]),
-            "subtitleStatus": f"已拉取 {len(info['subtitles'])} 句 CC 字幕，切分为 {len(segments)} 段。",
+            "subtitleCount": len(subs),
+            "subtitleStatus": f"已通过{source_label}获取 {len(subs)} 句字幕，切分为 {len(segments)} 段。",
             "segments": segments,
         }
     except Exception as exc:
@@ -560,6 +764,30 @@ def verify_bili(x_bili_cookie: Optional[str] = Header(default=None)) -> Dict[str
         }
     except Exception as exc:
         return {"reachable": False, "isLogin": False, "message": f"无法连通 B站接口：{exc}"}
+
+
+@app.post("/api/bilibili/qrcode/generate")
+def bilibili_qrcode_generate() -> Dict[str, Any]:
+    """调用独立模块 script/bili_qr_login.py 生成 B站扫码登录二维码。"""
+    from script.bili_qr_login import generate_qr_login
+
+    try:
+        return generate_qr_login()
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"生成 B站登录二维码失败：{exc}") from exc
+
+
+@app.get("/api/bilibili/qrcode/poll")
+def bilibili_qrcode_poll(qrcodeKey: str = Query(...)) -> Dict[str, Any]:
+    """调用独立模块 script/bili_qr_login.py 轮询 B站扫码登录状态。"""
+    from script.bili_qr_login import poll_qr_login
+
+    try:
+        return poll_qr_login(qrcodeKey)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"轮询 B站扫码状态失败：{exc}") from exc
 
 
 @app.get("/api/tieba/search")
@@ -612,13 +840,39 @@ def ingest_bilibili_video(
     """拉取字幕分段并灌入 Chroma video_segments。"""
     if not re.fullmatch(r"BV[0-9A-Za-z]{10}", req.bvid):
         raise HTTPException(status_code=400, detail="无效的 BV 号")
-    from script.process_videos import DEFAULT_VIDEOS_DIR, save_segments, segment_subtitles
+    from script.process_videos import (
+        DEFAULT_VIDEOS_DIR,
+        has_meaningful_subtitles,
+        save_segments,
+        segment_subtitles,
+        transcribe_bilibili_with_funasr,
+    )
 
     safe_domain = "flower" if req.domain == "flower" else "fish"
+    cookie = _sanitize_cookie(x_bili_cookie)
     try:
-        info = _fetch_bilibili_info_with_cookie(req.bvid, cookie=x_bili_cookie or "")
+        info = _fetch_bilibili_info_with_cookie(req.bvid, cookie=cookie)
+        subs = info["subtitles"]
+        used_asr = False
+        if not has_meaningful_subtitles(subs):
+            try:
+                asr_subs = transcribe_bilibili_with_funasr(
+                    req.bvid,
+                    cookie=cookie,
+                    models_root=Path(str(RUNTIME_SETTINGS.get("asrModelsRoot") or "")),
+                    asr_model_name=str(RUNTIME_SETTINGS.get("asrModel") or ""),
+                    vad_model_name=str(RUNTIME_SETTINGS.get("vadModel") or ""),
+                    punc_model_name=str(RUNTIME_SETTINGS.get("puncModel") or ""),
+                    release_vram=True,
+                )
+                if asr_subs:
+                    subs = asr_subs
+                    used_asr = True
+            except Exception as exc:
+                logger.warning("离线 FunASR 转写 %s 失败，回退原字幕: %s", req.bvid, exc)
+
         segments = segment_subtitles(
-            info["subtitles"],
+            subs,
             bvid=info["bvid"],
             title=info["title"],
             domain=safe_domain,

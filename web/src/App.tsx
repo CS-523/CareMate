@@ -440,6 +440,10 @@ export default function App() {
             <KnowledgeBaseView
               items={kbItems}
               ingestJobs={ingestJobs}
+              backendStats={health.stats}
+              settings={settings}
+              sameOriginFastapi={health.sameOriginFastapi}
+              isFastapiConnected={health.mode === 'fastapi' && health.connected}
               onToggleEnabled={handleToggleKbEnabled}
               onDeleteItem={handleDeleteKbItem}
               onOpenBookUpload={() => setBookModalOpen(true)}

@@ -1,19 +1,24 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   BookOpen,
   BookPlus,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   ExternalLink,
   Film,
   Image as ImageIcon,
+  Loader2,
   MessageSquareText,
   Search,
   Trash2,
   X,
 } from 'lucide-react';
-import { isSafeHttpUrl } from '../services/caremateApi';
+import { isSafeHttpUrl, queryFastapiKbItems } from '../services/caremateApi';
 import {
+  BackendHealthStatus,
   CareDomain,
+  CareMateSettings,
   IngestJob,
   KnowledgeCollection,
   KnowledgeRecord,
@@ -21,9 +26,15 @@ import {
 import { HelpTooltip } from './HelpTooltip';
 import { SafeImage } from './SafeImage';
 
+const PAGE_SIZE = 30;
+
 interface KnowledgeBaseViewProps {
   items: KnowledgeRecord[];
   ingestJobs: IngestJob[];
+  backendStats?: BackendHealthStatus['stats'];
+  settings?: CareMateSettings;
+  sameOriginFastapi?: boolean;
+  isFastapiConnected?: boolean;
   onToggleEnabled: (id: string) => void;
   onDeleteItem: (id: string) => void;
   onOpenBookUpload: () => void;
@@ -58,6 +69,10 @@ const COLLECTION_META: Record<
 export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
   items,
   ingestJobs,
+  backendStats,
+  settings,
+  sameOriginFastapi,
+  isFastapiConnected,
   onToggleEnabled,
   onDeleteItem,
   onOpenBookUpload,
@@ -65,18 +80,71 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
   const [collectionFilter, setCollectionFilter] = useState<'all' | KnowledgeCollection>('all');
   const [domainFilter, setDomainFilter] = useState<CareDomain>('auto');
   const [searchText, setSearchText] = useState('');
+  const [page, setPage] = useState(0);
+  const [remotePage, setRemotePage] = useState<{
+    items: KnowledgeRecord[];
+    total: number;
+    hasMore: boolean;
+  } | null>(null);
+  const [loadingRemote, setLoadingRemote] = useState(false);
   const [selectedItem, setSelectedItem] = useState<KnowledgeRecord | null>(null);
 
+  useEffect(() => {
+    setPage(0);
+  }, [collectionFilter, domainFilter, searchText]);
+
+  useEffect(() => {
+    if (!isFastapiConnected || !settings) {
+      setRemotePage(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      setLoadingRemote(true);
+      const res = await queryFastapiKbItems(settings, sameOriginFastapi, {
+        collection: collectionFilter,
+        domain: domainFilter,
+        q: searchText,
+        offset: page * PAGE_SIZE,
+        limit: PAGE_SIZE,
+      });
+      if (!cancelled) {
+        setRemotePage(res);
+        setLoadingRemote(false);
+      }
+    }, 200);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    isFastapiConnected,
+    settings,
+    sameOriginFastapi,
+    collectionFilter,
+    domainFilter,
+    searchText,
+    page,
+  ]);
+
   const counts = useMemo(() => {
-    return {
+    const localCounts = {
       text_chunks: items.filter((i) => i.collection === 'text_chunks').length,
       video_segments: items.filter((i) => i.collection === 'video_segments').length,
       images: items.filter((i) => i.collection === 'images').length,
       crawled_notes: items.filter((i) => i.collection === 'crawled_notes').length,
     };
-  }, [items]);
+    if (!backendStats) return localCounts;
+    return {
+      text_chunks: Math.max(localCounts.text_chunks, backendStats.textChunks),
+      video_segments: Math.max(localCounts.video_segments, backendStats.videoSegments),
+      images: Math.max(localCounts.images, backendStats.images),
+      crawled_notes: Math.max(localCounts.crawled_notes, backendStats.crawledNotes),
+    };
+  }, [items, backendStats]);
 
-  const filteredItems = useMemo(() => {
+  const localFilteredItems = useMemo(() => {
     const q = searchText.trim().toLowerCase();
     return items.filter((item) => {
       if (collectionFilter !== 'all' && item.collection !== collectionFilter) return false;
@@ -87,6 +155,17 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
         .includes(q);
     });
   }, [items, collectionFilter, domainFilter, searchText]);
+
+  const filteredItems = useMemo(() => {
+    if (!remotePage) return localFilteredItems;
+    if (page !== 0) return remotePage.items;
+    const customLocal = localFilteredItems.filter((i) => i.isCustom);
+    const remoteIds = new Set(remotePage.items.map((r) => r.id));
+    return [...customLocal.filter((c) => !remoteIds.has(c.id)), ...remotePage.items];
+  }, [remotePage, localFilteredItems, page]);
+
+  const totalMatched = remotePage ? remotePage.total : localFilteredItems.length;
+  const hasMore = remotePage ? remotePage.hasMore : false;
 
   return (
     <div className="space-y-5">
@@ -229,7 +308,12 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
         </div>
 
         {/* High-Density Knowledge List */}
-        {filteredItems.length === 0 ? (
+        {loadingRemote ? (
+          <div className="p-12 text-center text-xs text-[#5A6760] flex items-center justify-center gap-2">
+            <Loader2 className="w-4 h-4 animate-spin text-[#1E4D3B]" />
+            <span>正在从 Chroma 向量库检索知识条目...</span>
+          </div>
+        ) : filteredItems.length === 0 ? (
           <div className="p-10 text-center space-y-3">
             <p className="text-sm font-medium text-[#1B2420]">暂无符合筛选条件的知识条目</p>
             <p className="text-xs text-[#5A6760]">
@@ -323,6 +407,35 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
                 </div>
               </div>
             ))}
+          </div>
+        )}
+
+        {isFastapiConnected && (totalMatched > PAGE_SIZE || page > 0) && (
+          <div className="px-4 py-3 border-t border-[#EFECE5] bg-[#FAF9F6] flex flex-wrap items-center justify-between gap-2 text-xs text-[#5A6760]">
+            <span>
+              共匹配 <span className="font-mono font-semibold text-[#1B2420]">{totalMatched}</span> 条 · 当前第{' '}
+              <span className="font-mono font-semibold text-[#1B2420]">{page + 1}</span> 页（每页 {PAGE_SIZE} 条）
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setPage((p) => Math.max(0, p - 1))}
+                disabled={page === 0 || loadingRemote}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-[#D8D1C4] bg-white text-[#1B2420] hover:bg-[#EFECE5] disabled:opacity-40"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+                <span>上一页</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setPage((p) => p + 1)}
+                disabled={!hasMore || loadingRemote}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-[#D8D1C4] bg-white text-[#1B2420] hover:bg-[#EFECE5] disabled:opacity-40"
+              >
+                <span>下一页</span>
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
         )}
       </div>

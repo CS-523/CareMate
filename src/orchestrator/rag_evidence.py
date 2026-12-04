@@ -22,6 +22,8 @@ from ..rag_retriever import (
 # 每条回答最多内嵌几张图鉴；Chinese-CLIP 余弦分下限，低于视为噪声不展示
 IMAGE_DISPLAY_K = 3
 IMAGE_DISPLAY_MIN_SCORE = 0.35
+# 确定性文本检索默认召回条数（可通过运行时配置热更新）
+DEFAULT_TEXT_TOP_K = 4
 
 
 def collect_display_images(hits: List[Any]) -> List[Dict[str, Any]]:
@@ -62,7 +64,7 @@ def gather_text_evidence(
     retriever = RAGRetriever.shared()
     try:
         search_fn = getattr(retriever, "hybrid_search_text", None) or retriever.search_text
-        hits = search_fn(question, k=4, domain=domain)
+        hits = search_fn(question, k=DEFAULT_TEXT_TOP_K, domain=domain)
     except VectorStoreUnavailable as exc:
         return (f"【知识库暂不可用：{exc}】", citations, False)
     if not hits:

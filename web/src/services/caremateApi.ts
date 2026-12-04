@@ -90,6 +90,7 @@ export async function checkBackendHealth(
           mode?: string;
           stats?: BackendHealthStatus['stats'];
           gradioMounted?: boolean;
+          asrPipeline?: BackendHealthStatus['asrPipeline'];
         };
         if (data.mode === 'fastapi') {
           return {
@@ -100,6 +101,7 @@ export async function checkBackendHealth(
             message: '已自动接入同源 CareMate FastAPI 后端（单端口直连本地小模型与 Chroma）',
             stats: data.stats || localStats,
             gradioMounted: Boolean(data.gradioMounted),
+            asrPipeline: data.asrPipeline,
           };
         }
       }
@@ -119,6 +121,7 @@ export async function checkBackendHealth(
         const data = (await resp.json()) as {
           stats?: BackendHealthStatus['stats'];
           gradioMounted?: boolean;
+          asrPipeline?: BackendHealthStatus['asrPipeline'];
         };
         return {
           mode: 'fastapi',
@@ -128,6 +131,7 @@ export async function checkBackendHealth(
           message: `已连接本地 CareMate FastAPI 后端（${base}）`,
           stats: data.stats || localStats,
           gradioMounted: Boolean(data.gradioMounted),
+          asrPipeline: data.asrPipeline,
         };
       }
       return {
@@ -160,28 +164,63 @@ export async function checkBackendHealth(
   };
 }
 
+export async function queryFastapiKbItems(
+  settings: CareMateSettings,
+  sameOriginFastapi: boolean | undefined,
+  params: {
+    collection?: 'all' | 'text_chunks' | 'video_segments' | 'images' | 'crawled_notes';
+    domain?: CareDomain;
+    q?: string;
+    offset?: number;
+    limit?: number;
+  },
+): Promise<{ items: KnowledgeRecord[]; total: number; hasMore: boolean } | null> {
+  const base = resolveFastapiBase(settings, sameOriginFastapi);
+  if (base === null) return null;
+  try {
+    const qs = new URLSearchParams({
+      collection: params.collection || 'all',
+      domain: params.domain || 'auto',
+      q: params.q || '',
+      offset: String(params.offset ?? 0),
+      limit: String(params.limit ?? 30),
+    });
+    const resp = await fetch(`${base}/api/kb/items?${qs.toString()}`, {
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as {
+      items?: KnowledgeRecord[];
+      total?: number;
+      hasMore?: boolean;
+    };
+    const items = Array.isArray(data.items)
+      ? data.items.map((item) => ({
+          ...item,
+          imageUrl: resolveApiAssetUrl(item.imageUrl, base),
+        }))
+      : [];
+    return {
+      items,
+      total: Number(data.total ?? items.length),
+      hasMore: Boolean(data.hasMore),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchFastapiKbItems(
   settings: CareMateSettings,
   sameOriginFastapi?: boolean,
 ): Promise<KnowledgeRecord[] | null> {
-  const base = resolveFastapiBase(settings, sameOriginFastapi);
-  if (base === null) return null;
-  try {
-    const resp = await fetch(`${base}/api/kb/items?limit=90`, {
-      signal: AbortSignal.timeout(6000),
-    });
-    if (!resp.ok) return null;
-    const data = (await resp.json()) as { items?: KnowledgeRecord[] };
-    if (Array.isArray(data.items) && data.items.length > 0) {
-      return data.items.map((item) => ({
-        ...item,
-        imageUrl: resolveApiAssetUrl(item.imageUrl, base),
-      }));
-    }
-    return null;
-  } catch {
-    return null;
-  }
+  const res = await queryFastapiKbItems(settings, sameOriginFastapi, {
+    collection: 'all',
+    domain: 'auto',
+    offset: 0,
+    limit: 60,
+  });
+  return res && res.items.length > 0 ? res.items : null;
 }
 
 export async function syncSettingsToFastapi(
@@ -203,6 +242,10 @@ export async function syncSettingsToFastapi(
         embeddingEndpoint: settings.embeddingEndpoint,
         embeddingModel: settings.embeddingModel,
         clipModel: settings.clipModel,
+        asrModelsRoot: settings.asrModelsRoot,
+        asrModel: settings.asrModel,
+        vadModel: settings.vadModel,
+        puncModel: settings.puncModel,
         textStrongScore: settings.textStrongScore,
         textWeakScore: settings.textWeakScore,
         topK: settings.topK,
@@ -319,6 +362,43 @@ export async function verifyBilibiliCredentials(
       throw new Error(`检测请求失败 (HTTP ${resp.status})`);
 }
 return await resp.json();
+}
+
+export async function generateBiliQrCode(
+  settings?: CareMateSettings,
+  sameOriginFastapi?: boolean,
+): Promise<{ qrcodeKey: string; url: string; qrImageDataUrl: string }> {
+  const base = settings ? resolveFastapiBase(settings, sameOriginFastapi) ?? '' : '';
+  const resp = await fetch(`${base}/api/bilibili/qrcode/generate`, {
+    method: 'POST',
+  });
+  const data = await resp.json();
+  if (!resp.ok) {
+    throw new Error(data.detail || `生成二维码失败 (HTTP ${resp.status})`);
+  }
+  return data;
+}
+
+export async function pollBiliQrCode(
+  qrcodeKey: string,
+  settings?: CareMateSettings,
+  sameOriginFastapi?: boolean,
+): Promise<{
+  status: 'pending' | 'scanned' | 'expired' | 'confirmed' | 'error';
+  code: number;
+  message: string;
+  uname?: string;
+  credentials?: BilibiliSessionCredentials;
+}> {
+  const base = settings ? resolveFastapiBase(settings, sameOriginFastapi) ?? '' : '';
+  const resp = await fetch(
+    `${base}/api/bilibili/qrcode/poll?qrcodeKey=${encodeURIComponent(qrcodeKey)}`,
+  );
+  const data = await resp.json();
+  if (!resp.ok) {
+    throw new Error(data.detail || `轮询扫码状态失败 (HTTP ${resp.status})`);
+  }
+  return data;
 }
 
 export async function ingestBilibiliToFastapi(

@@ -15,9 +15,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -27,6 +30,15 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 DEFAULT_VIDEOS_DIR = REPO_ROOT / "data" / "processed_videos"
+DEFAULT_MODELSCOPE_MODELS_DIR = Path(
+    os.getenv("MODELSCOPE_CACHE_MODELS", "/remote-home/sunxiaoting/ybkong/cache/modelscope/models")
+)
+
+_FUNASR_MODEL_DIRS = {
+    "asr": "iic--speech_seaco_paraformer_large_asr_nat-zh-cn-16k-common-vocab8404-pytorch",
+    "vad": "iic--speech_fsmn_vad_zh-cn-16k-common-pytorch",
+    "punc": "iic--punc_ct-transformer_cn-en-common-vocab471067-large",
+}
 
 _BILI_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124.0 Safari/537.36",
@@ -159,10 +171,12 @@ def segment_subtitles(
         texts: List[str] = []
         actual_end = subtitles[i]["end"]
         j = i
+        last_line = ""
         while j < n and subtitles[j]["start"] <= win_end_limit:
             t = (subtitles[j].get("text") or "").strip()
-            if t:
+            if t and t != last_line:
                 texts.append(t)
+                last_line = t
             actual_end = max(actual_end, subtitles[j]["end"])
             j += 1
 
@@ -200,15 +214,190 @@ def segment_subtitles(
     return segments
 
 
+def _get_ffmpeg_exe() -> str:
+    """优先使用系统 ffmpeg，找不到时回退到 imageio-ffmpeg 内置二进制。"""
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError("未找到 ffmpeg，请安装系统 ffmpeg 或 imageio-ffmpeg") from exc
+
+
+def _resolve_local_model_dir(models_root: Path, folder_or_path: str) -> str:
+    """解析 ModelScope 本地缓存目录或绝对路径到具体 snapshot 路径（完全离线）。"""
+    raw = (folder_or_path or "").strip()
+    if not raw:
+        raise FileNotFoundError("模型目录配置为空")
+    candidate = Path(raw)
+    if candidate.is_absolute():
+        base = candidate
+    else:
+        base = models_root / raw
+        if not base.exists() and "/" in raw:
+            base = models_root / raw.replace("/", "--")
+    if not base.exists():
+        raise FileNotFoundError(f"未找到本地离线模型目录：{base}")
+    snapshots_dir = base / "snapshots"
+    if snapshots_dir.is_dir():
+        candidates = sorted(p for p in snapshots_dir.iterdir() if p.is_dir())
+        if candidates:
+            return str(candidates[0])
+    return str(base)
+
+
+def has_meaningful_subtitles(subtitles: List[Dict[str, Any]]) -> bool:
+    """判断 CC 字幕是否有效（过滤仅含片头广告/过短字幕的视频）。"""
+    if not subtitles:
+        return False
+    total_chars = sum(len((s.get("text") or "").strip()) for s in subtitles)
+    max_end = max(float(s.get("end", 0.0) or 0.0) for s in subtitles)
+    return len(subtitles) >= 3 and total_chars >= 30 and max_end >= 15.0
+
+
+def download_bilibili_audio_wav(
+    bvid: str,
+    work_dir: Path,
+    cookie: str = "",
+) -> Path:
+    """用 yt-dlp 下载 B站音轨，并通过 ffmpeg 转为 16kHz 单声道 WAV（防时间戳漂移）。"""
+    import yt_dlp
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    raw_tpl = str(work_dir / f"{bvid}.%(ext)s")
+    headers = dict(_BILI_HEADERS)
+    if cookie.strip():
+        headers["Cookie"] = cookie.strip()
+
+    ydl_opts = {
+        "format": "bestaudio/best",
+        "outtmpl": raw_tpl,
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "http_headers": headers,
+    }
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(f"https://www.bilibili.com/video/{bvid}", download=True)
+        downloaded_path = Path(ydl.prepare_filename(info))
+
+    if not downloaded_path.exists():
+        matches = sorted(work_dir.glob(f"{bvid}.*"))
+        if not matches:
+            raise RuntimeError(f"yt-dlp 未能下载 {bvid} 音轨")
+        downloaded_path = matches[0]
+
+    wav_path = work_dir / f"{bvid}_16k.wav"
+    ffmpeg_exe = _get_ffmpeg_exe()
+    cmd = [
+        ffmpeg_exe, "-y",
+        "-i", str(downloaded_path),
+        "-ar", "16000",
+        "-ac", "1",
+        str(wav_path),
+    ]
+    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    if res.returncode != 0 or not wav_path.exists():
+        raise RuntimeError(f"ffmpeg 转换 16kHz WAV 失败：{res.stderr[:300]}")
+    return wav_path
+
+
+def transcribe_wav_with_funasr(
+    wav_path: Path,
+    *,
+    models_root: Path = DEFAULT_MODELSCOPE_MODELS_DIR,
+    asr_model_name: str = _FUNASR_MODEL_DIRS["asr"],
+    vad_model_name: str = _FUNASR_MODEL_DIRS["vad"],
+    punc_model_name: str = _FUNASR_MODEL_DIRS["punc"],
+    device: Optional[str] = None,
+    release_vram: bool = True,
+) -> List[Dict[str, Any]]:
+    """使用本地离线 FunASR（Paraformer + FSMN-VAD + CT-Punc）转写 16kHz WAV 并输出句级时间戳。"""
+    import torch
+    from funasr import AutoModel
+
+    target_device = device or ("cuda:0" if torch.cuda.is_available() else "cpu")
+    asr_dir = _resolve_local_model_dir(models_root, asr_model_name)
+    vad_dir = _resolve_local_model_dir(models_root, vad_model_name)
+    punc_dir = _resolve_local_model_dir(models_root, punc_model_name)
+
+    asr_model = AutoModel(
+        model=asr_dir,
+        vad_model=vad_dir,
+        punc_model=punc_dir,
+        device=target_device,
+        disable_update=True,
+    )
+    try:
+        res = asr_model.generate(
+            input=str(wav_path),
+            sentence_timestamp=True,
+            batch_size_s=300,
+        )
+    finally:
+        if release_vram:
+            del asr_model
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+    subtitles: List[Dict[str, Any]] = []
+    for item in res or []:
+        sent_list = item.get("sentence_info") or []
+        if sent_list:
+            for sent in sent_list:
+                txt = str(sent.get("text") or "").strip()
+                if not txt:
+                    continue
+                start_sec = float(sent.get("start", 0) or 0) / 1000.0
+                end_sec = float(sent.get("end", 0) or 0) / 1000.0
+                subtitles.append({
+                    "start": start_sec,
+                    "end": max(start_sec, end_sec),
+                    "text": txt,
+                })
+        else:
+            full_text = str(item.get("text") or "").strip()
+            if full_text:
+                subtitles.append({"start": 0.0, "end": 0.0, "text": full_text})
+    return subtitles
+
+
+def transcribe_bilibili_with_funasr(
+    bvid: str,
+    *,
+    cookie: str = "",
+    models_root: Path = DEFAULT_MODELSCOPE_MODELS_DIR,
+    asr_model_name: str = _FUNASR_MODEL_DIRS["asr"],
+    vad_model_name: str = _FUNASR_MODEL_DIRS["vad"],
+    punc_model_name: str = _FUNASR_MODEL_DIRS["punc"],
+    release_vram: bool = True,
+) -> List[Dict[str, Any]]:
+    """下载 B站音轨转 16kHz WAV 并使用离线 FunASR 生成带时间戳字幕。"""
+    with tempfile.TemporaryDirectory(prefix=f"bili_asr_{bvid}_") as tmp:
+        wav_path = download_bilibili_audio_wav(bvid, Path(tmp), cookie=cookie)
+        return transcribe_wav_with_funasr(
+            wav_path,
+            models_root=models_root,
+            asr_model_name=asr_model_name,
+            vad_model_name=vad_model_name,
+            punc_model_name=punc_model_name,
+            release_vram=release_vram,
+        )
+
+
 def attach_keyframes_with_vlm(
     segments: List[Dict[str, Any]],
     video_path: Path,
     out_dir: Path,
     use_vlm: bool = True,
 ) -> None:
-    """若提供本地视频文件且系统有 ffmpeg，按分段中点抽帧并用 VLM 生成画面描述。"""
+    """若提供本地视频文件，按分段中点抽帧并用 VLM 生成画面描述。"""
     if not video_path or not video_path.exists():
         return
+    ffmpeg_exe = _get_ffmpeg_exe()
     kf_dir = out_dir / "keyframes"
     kf_dir.mkdir(parents=True, exist_ok=True)
     for seg in segments:
@@ -216,7 +405,7 @@ def attach_keyframes_with_vlm(
         kf_file = kf_dir / f"kf_{mid}.jpg"
         if not kf_file.exists():
             cmd = [
-                "ffmpeg", "-y", "-ss", str(mid), "-i", str(video_path),
+                ffmpeg_exe, "-y", "-ss", str(mid), "-i", str(video_path),
                 "-frames:v", "1", "-q:v", "3", str(kf_file),
             ]
             res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -251,6 +440,7 @@ def main() -> int:
     parser.add_argument("--domain", choices=["fish", "flower"], required=True)
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_VIDEOS_DIR)
     parser.add_argument("--window-sec", type=int, default=60)
+    parser.add_argument("--no-asr", action="store_true", help="禁用无 CC 字幕时的离线 FunASR 语音转写兜底")
     parser.add_argument("--ingest", action="store_true", help="处理后立即灌入 Chroma video_segments")
     parser.add_argument("--embedding-url", default="http://localhost:8002/v1")
     parser.add_argument("--model", default="Qwen3-Embedding-0.6B")
@@ -268,8 +458,12 @@ def main() -> int:
     elif args.bvid:
         info = fetch_bilibili_info_and_subtitles(args.bvid)
         bvid = info["bvid"]
+        subs = info["subtitles"]
+        if not has_meaningful_subtitles(subs) and not args.no_asr:
+            print(f"[ASR] {bvid} 缺少有效 CC 字幕，启用离线 FunASR 语音转写...")
+            subs = transcribe_bilibili_with_funasr(bvid, release_vram=True)
         segments = segment_subtitles(
-            info["subtitles"],
+            subs,
             bvid=bvid,
             title=args.title or info["title"],
             domain=args.domain,

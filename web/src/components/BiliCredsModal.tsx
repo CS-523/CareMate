@@ -1,6 +1,20 @@
-import React, { useState } from 'react';
-import { CheckCircle2, KeyRound, Loader2, ShieldCheck, Trash2, X } from 'lucide-react';
-import { hasBiliCredentials, verifyBilibiliCredentials } from '../services/caremateApi';
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  CheckCircle2,
+  KeyRound,
+  Loader2,
+  QrCode,
+  RefreshCw,
+  ShieldCheck,
+  Trash2,
+  X,
+} from 'lucide-react';
+import {
+  generateBiliQrCode,
+  hasBiliCredentials,
+  pollBiliQrCode,
+  verifyBilibiliCredentials,
+} from '../services/caremateApi';
 import { BilibiliSessionCredentials, CareMateSettings } from '../types/caremate';
 import { HelpTooltip } from './HelpTooltip';
 
@@ -21,12 +35,78 @@ export const BiliCredsModal: React.FC<BiliCredsModalProps> = ({
   onChange,
   onClose,
 }) => {
+  const [mode, setMode] = useState<'qr' | 'manual'>('qr');
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{
     reachable: boolean;
     isLogin: boolean;
     message: string;
   } | null>(null);
+
+  const [qrLoading, setQrLoading] = useState(false);
+  const [qrData, setQrData] = useState<{
+    qrcodeKey: string;
+    url: string;
+    qrImageDataUrl: string;
+  } | null>(null);
+  const [qrStatus, setQrStatus] = useState<{
+    status: 'idle' | 'pending' | 'scanned' | 'expired' | 'confirmed' | 'error';
+    message: string;
+  }>({ status: 'idle', message: '' });
+
+  const startQrLogin = useCallback(async () => {
+    setQrLoading(true);
+    setQrStatus({ status: 'idle', message: '正在向 B站申请登录二维码...' });
+    try {
+      const data = await generateBiliQrCode(settings, sameOriginFastapi);
+      setQrData(data);
+      setQrStatus({ status: 'pending', message: '请打开手机 B站 App 扫描下方二维码' });
+    } catch (err) {
+      setQrData(null);
+      setQrStatus({
+        status: 'error',
+        message: err instanceof Error ? err.message : '申请二维码失败',
+      });
+    } finally {
+      setQrLoading(false);
+    }
+  }, [settings, sameOriginFastapi]);
+
+  useEffect(() => {
+    if (!open || mode !== 'qr') return;
+    if (!qrData && !qrLoading && qrStatus.status === 'idle') {
+      startQrLogin();
+    }
+  }, [open, mode, qrData, qrLoading, qrStatus.status, startQrLogin]);
+
+  useEffect(() => {
+    if (!open || mode !== 'qr' || !qrData?.qrcodeKey) return;
+    if (qrStatus.status !== 'pending' && qrStatus.status !== 'scanned') return;
+
+    const timer = window.setInterval(async () => {
+      try {
+        const res = await pollBiliQrCode(qrData.qrcodeKey, settings, sameOriginFastapi);
+        if (res.status === 'confirmed' && res.credentials) {
+          onChange(res.credentials);
+          setQrStatus({ status: 'confirmed', message: res.message });
+          setTestResult({
+            reachable: true,
+            isLogin: true,
+            message: res.message,
+          });
+        } else {
+          setQrStatus({ status: res.status, message: res.message });
+        }
+      } catch (err) {
+        setQrStatus({
+          status: 'error',
+          message: err instanceof Error ? err.message : '轮询状态失败',
+        });
+      }
+    }, 2000);
+
+    return () => window.clearInterval(timer);
+  }, [open, mode, qrData?.qrcodeKey, qrStatus.status, settings, sameOriginFastapi, onChange]);
 
   if (!open) return null;
 
@@ -95,6 +175,108 @@ export const BiliCredsModal: React.FC<BiliCredsModalProps> = ({
             </p>
           </div>
 
+          <div className="flex items-center gap-2 border-b border-[#EFECE5] pb-3">
+            <button
+              type="button"
+              onClick={() => setMode('qr')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+                mode === 'qr'
+                  ? 'bg-[#1E4D3B] text-white'
+                  : 'bg-[#FAF9F6] text-[#5A6760] border border-[#D8D1C4] hover:text-[#1B2420]'
+              }`}
+            >
+              <QrCode className="w-3.5 h-3.5" />
+              <span>手机扫码自动登录（推荐）</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode('manual')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+                mode === 'manual'
+                  ? 'bg-[#1E4D3B] text-white'
+                  : 'bg-[#FAF9F6] text-[#5A6760] border border-[#D8D1C4] hover:text-[#1B2420]'
+              }`}
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              <span>手动填写 Cookie</span>
+            </button>
+          </div>
+
+          {mode === 'qr' ? (
+            <div className="p-4 rounded-xl border border-[#E2DDD3] bg-[#FAF9F6] flex flex-col items-center text-center space-y-3">
+              {qrLoading ? (
+                <div className="w-44 h-44 rounded-xl border border-[#E2DDD3] bg-white flex flex-col items-center justify-center gap-2 text-xs text-[#5A6760]">
+                  <Loader2 className="w-5 h-5 animate-spin text-[#0F6B73]" />
+                  <span>正在生成二维码...</span>
+                </div>
+              ) : qrData?.qrImageDataUrl ? (
+                <div className="relative p-2 rounded-xl border border-[#D8D1C4] bg-white">
+                  <img
+                    src={qrData.qrImageDataUrl}
+                    alt="B站扫码登录二维码"
+                    className={`w-40 h-40 object-contain ${
+                      qrStatus.status === 'expired' ? 'opacity-25' : ''
+                    }`}
+                  />
+                  {qrStatus.status === 'expired' && (
+                    <div className="absolute inset-0 flex items-center justify-center">
+                      <button
+                        type="button"
+                        onClick={startQrLogin}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1E4D3B] text-white text-xs font-medium shadow"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>刷新二维码</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="w-44 h-44 rounded-xl border border-[#E2DDD3] bg-white flex flex-col items-center justify-center gap-2 px-4 text-xs text-[#5A6760]">
+                  <span>二维码暂未生成</span>
+                  <button
+                    type="button"
+                    onClick={startQrLogin}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#0F6B73] text-white font-medium"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    <span>重试</span>
+                  </button>
+                </div>
+              )}
+
+              <div className="space-y-1">
+                <p
+                  className={`text-xs font-medium ${
+                    qrStatus.status === 'confirmed'
+                      ? 'text-[#15803D]'
+                      : qrStatus.status === 'scanned'
+                        ? 'text-[#0F6B73]'
+                        : qrStatus.status === 'error' || qrStatus.status === 'expired'
+                          ? 'text-[#B45309]'
+                          : 'text-[#1B2420]'
+                  }`}
+                >
+                  {qrStatus.message || '请打开手机 B站 App 扫一扫'}
+                </p>
+                {qrStatus.status === 'confirmed' && creds.dedeUserId && (
+                  <p className="text-[11px] font-mono text-[#5A6760]">
+                    已自动填入 UID {creds.dedeUserId} 的 SESSDATA 与 bili_jct
+                  </p>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={startQrLogin}
+                disabled={qrLoading}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#0F6B73] border border-[#D8D1C4] bg-white rounded-lg hover:bg-[#EFECE5] disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${qrLoading ? 'animate-spin' : ''}`} />
+                <span>重新生成二维码</span>
+              </button>
+            </div>
+          ) : (
           <div className="space-y-3.5">
             <div>
               <div className="flex items-center gap-1.5 mb-1.5">
@@ -195,6 +377,7 @@ export const BiliCredsModal: React.FC<BiliCredsModalProps> = ({
               />
             </div>
           </div>
+          )}
 
           {testResult && (
             <div
