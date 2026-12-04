@@ -619,10 +619,10 @@ def _web_image_describer(image_path: str) -> str:
         return ""
 
 
-def web_deep_search(query: str, max_pages: int = 5) -> str:
-    """联网深度搜索并抓取网页全文：自动完成搜索→初筛→并发抓取→广告/相关性/质量/去重/安全过滤→分块打分。
+def web_deep_search(query: str, max_pages: int = 3) -> str:
+    """联网深度搜索并抓取网页全文：自动完成搜索→初筛→并发抓取→清洗过滤→分块打分。
 
-    参数 query 为搜索问题；max_pages 为最多处理的页面数（3~8，默认 5）。
+    参数 query 为搜索问题；max_pages 为最多处理的页面数（1~5，默认 3）。
     与 web_search 的区别：web_search 只给标题、链接和摘要；本工具返回抓取并
     清洗过滤后的正文要点，每条都标注来源链接与发布时间，适合知识库内容不足、
     需要最新网络资料或多源交叉验证时使用。
@@ -640,8 +640,8 @@ def web_deep_search(query: str, max_pages: int = 5) -> str:
         # 执行期缺包也要给模型友好提示，而不是暴露原始异常让它误判为可自行安装
         result = run_pipeline(
             query,
-            max_pages=max(3, min(int(max_pages), 8)),
-            image_describer=_web_image_describer,
+            max_pages=max(1, min(int(max_pages), 5)),
+            process_images=False,
         )
     except ImportError as exc:
         return (

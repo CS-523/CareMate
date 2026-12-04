@@ -86,7 +86,7 @@ SEARCH_CACHE_TTL_DAYS = 1     # 搜索结果列表缓存 1 天
 OLD_YEARS = 5                 # 发布超过 5 年标注为旧内容
 SEDIMENT_HITS = 3             # 被不同问题命中 >=3 次才成为沉淀候选
 SEDIMENT_SCORE = 70.0         # 且质量分 > 70
-MIN_KEEP_SCORE = 0.0          # 不按启发式分数硬拦截，交由大模型自行判断相关性
+MIN_KEEP_SCORE = 15.0         # 极简相关性底线：仅拦截完全不相关的垃圾页（如漫画/广告页）
 
 _UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
