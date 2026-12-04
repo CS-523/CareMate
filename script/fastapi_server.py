@@ -589,6 +589,15 @@ def list_kb_items(
     }
 
 
+@app.post("/api/preview/chat/stream")
+def preview_chat_not_supported():
+    """避免 SPA 兜底 GET 路由拦截 POST /api/preview/chat/stream 返回 405。"""
+    raise HTTPException(
+        status_code=404,
+        detail="当前为 FastAPI 后端模式，不提供 /api/preview/chat/stream，请使用 /api/chat/stream。",
+    )
+
+
 @app.post("/api/chat/stream")
 def chat_stream(req: ChatStreamRequest):
     """对接 AgentRuntime.run_deterministic_events 的标准 SSE 流式诊断接口。"""

@@ -55,6 +55,28 @@ function resolveFastapiBase(
   return null;
 }
 
+async function resolveFastapiBaseWithProbe(
+  settings: CareMateSettings,
+  sameOriginFastapi?: boolean,
+): Promise<string | null> {
+  const base = resolveFastapiBase(settings, sameOriginFastapi);
+  if (base !== null || sameOriginFastapi !== undefined) {
+    return base;
+  }
+  try {
+    const probe = await fetch('/api/health', { signal: AbortSignal.timeout(2000) });
+    if (probe.ok) {
+      const info = (await probe.json()) as { mode?: string };
+      if (info.mode === 'fastapi') {
+        return '';
+      }
+    }
+  } catch {
+    // ignore and fall back to preview mode
+  }
+  return null;
+}
+
 function resolveApiAssetUrl(url: string | undefined, base: string | null): string | undefined {
   if (!url) return url;
   if (base && url.startsWith('/api/')) {
@@ -231,7 +253,7 @@ export async function syncSettingsToFastapi(
   settings: CareMateSettings,
   sameOriginFastapi?: boolean,
 ): Promise<{ synced: boolean; message: string }> {
-  const base = resolveFastapiBase(settings, sameOriginFastapi);
+  const base = await resolveFastapiBaseWithProbe(settings, sameOriginFastapi);
   if (base === null) {
     return { synced: false, message: '配置已保存至本地工作台（当前为预览模式）。' };
   }
@@ -501,7 +523,10 @@ export async function streamCareMateChat(
   },
   callbacks: StreamCallbacks,
 ): Promise<void> {
-  const fastapiBase = resolveFastapiBase(params.settings, params.sameOriginFastapi);
+  const fastapiBase = await resolveFastapiBaseWithProbe(
+    params.settings,
+    params.sameOriginFastapi,
+  );
   const useFastapi = fastapiBase !== null;
   const endpoint = useFastapi ? `${fastapiBase}/api/chat/stream` : '/api/preview/chat/stream';
 

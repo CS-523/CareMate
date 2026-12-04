@@ -130,6 +130,10 @@ pip install playwright               # JS 渲染页面兜底（当前仅预留�
 | `EMBEDDING_MODEL` | 检索时使用的 Embedding 模型名 | `Qwen3-Embedding-0.6B` |
 | `VLM_DESCRIBE_MODEL` | Gradio 图片诊断时的视觉模型名 | `Qwen3-VL-4B-Instruct` |
 | `VLM_DESCRIBE_BASE_URL` | 图片诊断视觉模型端点 | `http://localhost:8001/v1` |
+| `BAIDU_API_KEY` / `BAIDU_SECRET_KEY` | 百度智能云图像识别（动物/植物/组合接口）AK/SK 鉴权，可在[百度智能云控制台](https://console.bce.baidu.com/ai-engine/imagesearch/overview/index)申请并在网页设置中填写 | 未设置时仅使用本地 VLM 识图 |
+| `BAIDU_IMAGE_BEARER_TOKEN` | 百度智能云图像识别 BCE v3 Bearer Token（`bce-v3/...`，可选替代 AK/SK） | 未设置 |
+| `FUNASR_DEVICE` | 指定离线 FunASR 视频转写推理设备（如 `cuda:4`） | 未设置时自动选择当前显存最空闲 GPU |
+| `MODELSCOPE_CACHE_MODELS` | 离线 FunASR 三件套本地模型根目录 | `/remote-home/sunxiaoting/ybkong/cache/modelscope/models` |
 | `RETRIEVAL_SYNONYMS_PATH` | 检索侧自定义同义词表 JSON 路径 | `src/retrieval_synonyms.json` |
 | `ENABLE_QUERY_REWRITE` | 设为 `1` 时启用轻量 LLM 辅助检索关键词扩展 | `0`（默认仅规则去噪 + 词表扩展） |
 | `RERANKER_BASE_URL` | 外部 Rerank 服务端点（如 `/v1/rerank`） | 未设置时走本地 `BGE_RERANKER_MODEL` 或内置多信号精排 |
@@ -537,14 +541,18 @@ cd web && npm run build && cd ..
 # 2. 单端口启动前后端（默认 http://localhost:7861）
 uvicorn script.fastapi_server:app --host 0.0.0.0 --port 7861
 
-# 可选：若需指定离线 FunASR 使用的 GPU（进程内默认使用 cuda:0，即所见第 0 张卡）
-CUDA_VISIBLE_DEVICES=2 uvicorn script.fastapi_server:app --host 0.0.0.0 --port 7861
+# 可选：指定离线 FunASR 使用的 GPU（未设置时自动选择显存最空闲的 GPU）
+FUNASR_DEVICE=cuda:4 uvicorn script.fastapi_server:app --host 0.0.0.0 --port 7861
 
 # 可选：同时挂载原 /gradio 页面
 CAREMATE_MOUNT_GRADIO=1 uvicorn script.fastapi_server:app --host 0.0.0.0 --port 7861
 ```
 
-> 说明：离线 FunASR 三件套（Paraformer + FSMN-VAD + CT-Punc）与本地 `Chinese-CLIP-ViT-L/14` 均在后端进程内按需加载，其中 FunASR 转写结束后会自动 `del asr_model` 并 `torch.cuda.empty_cache()` 释放显存；模型根目录与组件路径均可在网页端「系统与模型配置 -> 02」实时修改与校验。
+> 说明：
+> - **多模态识图与公网定种**：上传图片后支持本地 `Chinese-CLIP-ViT-L/14` 直接「以图搜图」匹配书籍图鉴；开启「允许联网」且配置了百度 `API Key / Secret Key`（可在「系统与模型配置 -> 02」填写）时，会调用百度图像识别组合接口 + 百科接口补全结构化资料。
+> - **可点击溯源与知识库跳转**：诊断回答的「直接检索出处」与右侧「本次检索溯源」支持点击打开公网链接，或直接点击本地书籍/图鉴出处跳转到知识库对应条目查看原文与原图；知识库支持全量分页与多词检索。
+> - **离线视频转写与显存管理**：离线 FunASR 三件套（Paraformer + FSMN-VAD + CT-Punc）与本地 `Chinese-CLIP` 按需加载，FunASR 会自动挑选最空闲 GPU 并在转写结束后 `del asr_model` + `torch.cuda.empty_cache()` 释放显存；模型路径均可在网页端实时修改与校验。
+> - **B站扫码登录**：支持在「B站凭据配置」弹窗中使用手机 B站 App 扫码自动提取并填入会话凭据。
 
 #### 远程访问（SSH 端口隧道）
 
@@ -663,19 +671,20 @@ swift/
 ├── src/
 │   ├── react_agent.py               # ReAct Agent 框架 + ChatLLM（主备端点自动切换）
 │   ├── agent_policy.py              # CLI 与 Gradio 共用的核心回答与安全规范
-│   ├── agent_tools.py               # 通用工具：搜索/读网页/深度搜索（含 VLM 识图钩子）/天气/百科/花草养护
+│   ├── agent_tools.py               # 通用工具：搜索/读网页（trafilatura + 图片/视频抽取）/深度搜索/天气/百科（含结构化卡片与配图）
 │   ├── embedding_client.py          # 4.1 Qwen3-Embedding 远程编码器 + Chinese-CLIP 本地图片编码器
 │   ├── vector_store.py              # 4.1 Chroma collection schema / upsert / 模型指纹
-│   ├── rag_retriever.py             # 4.2 混合检索（BM25+向量+RRF+精排）/ 视频检索
+│   ├── rag_retriever.py             # 4.2 混合检索（BM25+向量+RRF+精排）/ 以图搜图 / 视频检索
 │   ├── retrieval_synonyms.json      # 检索侧可插拔同义词表（支持热加载）
 │   ├── log_setup.py                 # 统一日志配置
 │   └── orchestrator/                # Agent 编排层
 │       ├── runtime.py               # AgentRuntime 统一入口与入口工具隔离配置
 │       ├── router.py                # IntentRouter 领域意图路由（当前消息优先计分）
-│       ├── strategies.py            # ReActStrategy（CLI）与 DeterministicRAGStrategy（Gradio）
+│       ├── strategies.py            # ReActStrategy（CLI）与 DeterministicRAGStrategy（网页端）
 │       ├── rag_evidence.py          # 确定性检索、动态覆盖度判定与图鉴筛选
 │       ├── rag_answer.py            # 直答 / 谨慎作答 / 联网 ReAct 构建
-│       ├── vision.py                # VLM 识图与以文搜图查询提取
+│       ├── baidu_vision.py          # 百度智能云动物/植物/组合图像识别 + 百科资料补全
+│       ├── vision.py                # VLM 识图与以图搜图/以文搜图查询提取
 │       ├── builtin_tools.py         # 域绑定 RAG 工具（search_text / search_image / search_video）
 │       └── domains.py / prompts.py / registry.py / memory.py / schema.py
 ├── tests/                           # 单元测试
