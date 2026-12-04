@@ -287,35 +287,6 @@ def identify_species_baidu(
                 citations.append(item["baike_url"])
         lines.append(line)
 
-    # 对 Top-1 物种优先通过百科开放接口获取结构化词条正文，必要时回退网页抓取
-    top_item = top_items[0]
-    top_name = str(top_item.get("name") or "").strip()
-    top_url = str(top_item.get("baike_url") or "").strip()
-    if top_name:
-        detail_text = ""
-        try:
-            from ..agent_tools import lookup_baike
-
-            cand = (lookup_baike(top_name) or "").strip()
-            if cand and "没有收录" not in cand:
-                detail_text = cand
-        except Exception as exc:
-            logger.debug("查询 %s 百科词条失败: %s", top_name, exc)
-        if not detail_text and top_url:
-            try:
-                from ..agent_tools import read_webpage
-
-                cand = (read_webpage(top_url) or "").strip()
-                if cand and "未提取到有效正文" not in cand:
-                    detail_text = cand
-            except Exception as exc:
-                logger.debug("读取百科网页 %s 失败: %s", top_url, exc)
-        if detail_text:
-            lines.append(f"\n【{top_name} · 百科完整资料】\n{detail_text}")
-            for u in re.findall(r"https?://[^\s)）\]]+", detail_text):
-                if u not in citations:
-                    citations.append(u)
-
     return {
         "ok": True,
         "items": top_items,

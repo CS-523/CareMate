@@ -255,7 +255,6 @@ class DeterministicRAGStrategy:
 
         # 1) 图片：先做 VLM 客观描述（若开启联网且配置了百度识图，则同步调用百度动植物识别定种）
         image_desc = ""
-        baidu_species_hint = ""
         if image_path:
             if allow_web and is_baidu_vision_configured():
                 try:
@@ -266,8 +265,6 @@ class DeterministicRAGStrategy:
                         for c in baidu_res.get("citations") or []:
                             if c not in citations:
                                 citations.append(c)
-                        top_item = (baidu_res.get("items") or [{}])[0]
-                        baidu_species_hint = str(top_item.get("name") or "").strip()
                 except Exception as exc:  # noqa: BLE001 - 公网识图故障不阻断本地流程
                     evidence_parts.append(f"（百度图像识别暂不可用：{exc}）")
 
@@ -290,8 +287,6 @@ class DeterministicRAGStrategy:
             if image_desc
             else request.text
         )
-        if baidu_species_hint and baidu_species_hint not in text_query:
-            text_query = f"{baidu_species_hint} {text_query}".strip()
         text_evidence, text_cites, covered = gather_text_evidence(text_query, domain)
         evidence_parts.append(text_evidence)
         citations.extend(text_cites)
@@ -318,23 +313,14 @@ class DeterministicRAGStrategy:
 
         evidence = "\n\n".join(p for p in evidence_parts if p)
 
-        # 3) 按覆盖情况确定性分流
-        if covered:
-            # 文字提问且书籍命中时，先抽具体品种名再配同领域图鉴，
-            # 避免用整句（尤其疾病/操作类问题）匹配到错位品种图；
-            # 上传图的配图已在第 2 步取得
-            if not image_path:
+        # 3) 分流：联网模式下交由 Agent 自主判断本地资料是否足够或需联网补充；离线模式按覆盖度生成
+        if allow_web:
+            if not image_path and covered:
                 yield status("③ 正在选取相关图鉴图片 …", citations)
                 image_query = pick_image_query(request.text, llm=llm)
                 if image_query:
                     display_images = search_display_images(image_query, domain)
-            yield status("④ 正在基于知识库资料生成回答 …", citations)
-            answer = direct_answer(
-                request.text, evidence, history_text=history_text, llm=llm
-            )
-            mode = "direct"
-        elif allow_web:
-            yield status("③ 知识库未覆盖，Agent 正在联网检索 …", citations)
+            yield status("③ 正在交由 Agent 综合评估资料并决定是否联网 …", citations)
             if web_agent_factory is not None:
                 agent = web_agent_factory()
             else:
@@ -351,6 +337,17 @@ class DeterministicRAGStrategy:
             with bind_context(ctx):
                 answer = agent.run(query)
             mode = "web_react"
+        elif covered:
+            if not image_path:
+                yield status("③ 正在选取相关图鉴图片 …", citations)
+                image_query = pick_image_query(request.text, llm=llm)
+                if image_query:
+                    display_images = search_display_images(image_query, domain)
+            yield status("④ 正在基于知识库资料生成回答 …", citations)
+            answer = direct_answer(
+                request.text, evidence, history_text=history_text, llm=llm
+            )
+            mode = "direct"
         else:
             yield status("③ 知识库未覆盖，基于现有资料谨慎作答 …", citations)
             answer = direct_answer(

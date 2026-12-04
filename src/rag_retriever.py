@@ -492,14 +492,6 @@ class _TextReranker:
                     + 0.12 * term_cov
                     + exact_phrase
                 )
-                # 专有名词强命中补偿：BM25 强命中且有语义支撑时提升置信度
-                if hit.bm25_score >= 4.0 and hit.dense_score >= 0.50:
-                    combined = max(combined, min(0.88, hit.dense_score + 0.18))
-                elif hit.bm25_score >= 2.0 and term_cov >= 0.5 and hit.dense_score >= 0.55:
-                    combined = max(combined, min(0.85, hit.dense_score + 0.12))
-                # 强向量且有词面支撑时保持高置信
-                if hit.dense_score >= TEXT_STRONG_SCORE and term_cov >= 0.35:
-                    combined = max(combined, hit.dense_score)
                 hit.rerank_score = round(min(1.0, combined), 4)
 
             hit.score = round(min(1.0, max(0.0, combined)), 4)
@@ -509,24 +501,10 @@ class _TextReranker:
 
 
 def is_confident_coverage(hits: List[RetrievalHit], query: str = "") -> bool:
-    """动态覆盖度判定：综合精排/向量分值与 BM25/词面重合，替代单一硬阈值。"""
+    """极简覆盖度判定：仅以最高分是否达到 TEXT_STRONG_SCORE 作为参考信号。"""
     if not hits:
         return False
-    top = hits[0]
-    if top.score >= TEXT_STRONG_SCORE:
-        return True
-    if top.score < TEXT_WEAK_SCORE:
-        return False
-
-    q_tokens = set(tokenize_zh(query)) if query else set()
-    if not q_tokens:
-        return False
-    haystack = (top.text or "").lower()
-    overlap = sum(1 for t in q_tokens if t in haystack) / len(q_tokens)
-    if (top.bm25_score >= 2.0 or top.rerank_score >= 0.70) and overlap >= 0.5:
-        return True
-    weak_strong = [h for h in hits[:3] if h.score >= 0.65]
-    return len(weak_strong) >= 2 and overlap >= 0.5
+    return hits[0].score >= TEXT_STRONG_SCORE
 
 
 def pack_evidence_hits(
@@ -936,20 +914,18 @@ def rag_search_text(question: str, domain: str = "") -> str:
     # 没有高置信命中：自动识别为"知识库可能未覆盖"，提示 Agent 判断后联网
     if not covered:
         lines = [
-            f"知识库中【没有高置信命中】，最高相关度仅 {top_score:.2f}"
-            f"（高置信阈值 {TEXT_STRONG_SCORE:.2f}）。",
-            "请判断下面的片段是否真正回答了用户问题：若只是别的物种、别的疾病"
-            "或泛泛沾边（例如问乌龟却查到龙鱼），说明知识库未覆盖，"
-            "应改用 web_search/web_deep_search 联网搜索，不要直接拿这些片段下结论。",
+            f"知识库最高相关度为 {top_score:.2f}（参考阈值 {TEXT_STRONG_SCORE:.2f}）。",
+            "请自行判断下面的原始片段是否真正回答了用户问题：若只是别的物种、别的疾病"
+            "或泛泛沾边（例如问乌龟却查到龙鱼），应改用 web_search/web_deep_search 联网搜索，不要直接据此下结论。",
         ]
-        shown = pack_evidence_hits((weak or hits)[:3], max_chars=1800)
-        lines.append(f"\n以下是仅有的弱相关片段（{len(shown)} 条，仅供判断）：")
+        shown = pack_evidence_hits(hits[:5], max_chars=5000)
+        lines.append(f"\n以下是检索到的片段（{len(shown)} 条）：")
         for i, hit in enumerate(shown, 1):
             lines.append(f"\n[{i}] 相关度 {hit.score:.2f}｜{hit.citation()}")
             lines.append(hit.text)
         return "\n".join(lines)
 
-    selected = pack_evidence_hits(strong or hits[:4], max_chars=2400)
+    selected = pack_evidence_hits(hits[:6], max_chars=5000)
     lines = [f"从知识库检索到 {len(selected)} 条高相关资料："]
     for i, hit in enumerate(selected, 1):
         lines.append(f"\n[{i}] 相关度 {hit.score:.2f}｜{hit.citation()}")

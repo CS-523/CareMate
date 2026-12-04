@@ -30,9 +30,9 @@ from typing import List, Optional, Tuple
 _UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 _TIMEOUT = 15
 _FETCH_LIMIT_BYTES = 512 * 1024   # read_webpage 最多下载 512KB
-# 单页正文字符上限：与 react_agent._OBSERVATION_MAX_CHARS（2000）对齐，
+# 单页正文字符上限：与 react_agent._OBSERVATION_MAX_CHARS（6000）对齐，
 # 避免 Observation 二次截断把末尾内容白白丢弃
-_TEXT_LIMIT = 2000
+_TEXT_LIMIT = 6000
 
 # 搜索请求的最小间隔（秒），降低被反爬封禁的概率
 _LAST_SEARCH_TS = 0.0

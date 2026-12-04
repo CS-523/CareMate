@@ -76,8 +76,8 @@ DOMAIN_INTERVAL = 2.5         # 同一域名两次请求最小间隔（秒），
 TOP_CANDIDATES = 8            # 初筛保留的候选 URL 数，方案要求 5~10
 MAX_PAGINATION_PAGES = 3      # 单篇多页文章默认抓取页数（方案硬上限 10）
 HARD_PAGE_CAP = 10            # 方案规定：单篇文章最多抓 10 页
-MIN_TEXT_LEN = 200            # 正文少于 200 字丢弃
-AD_RATIO_LIMIT = 0.30         # 广告段落占比 > 30% 丢弃整页
+MIN_TEXT_LEN = 100            # 正文少于 100 字丢弃（仅过滤空页/导航页）
+AD_RATIO_LIMIT = 0.80         # 放宽广告占比阈值，避免误杀带侧边栏的正常文章
 MAX_IMAGES_PER_PAGE = 5       # 单篇文章最多保留 5 张图片
 MIN_IMAGE_BYTES = 2 * 1024    # 小于 2KB 的图片视为装饰图
 MAX_CHUNK_TOKENS = 512        # 分块单块 token 上限，同 3.2.1
@@ -86,7 +86,7 @@ SEARCH_CACHE_TTL_DAYS = 1     # 搜索结果列表缓存 1 天
 OLD_YEARS = 5                 # 发布超过 5 年标注为旧内容
 SEDIMENT_HITS = 3             # 被不同问题命中 >=3 次才成为沉淀候选
 SEDIMENT_SCORE = 70.0         # 且质量分 > 70
-MIN_KEEP_SCORE = 40.0         # 综合分低于此值的页面不注入上下文
+MIN_KEEP_SCORE = 0.0          # 不按启发式分数硬拦截，交由大模型自行判断相关性
 
 _UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "

@@ -38,6 +38,11 @@ interface AgentWorkspaceProps {
 
 const URL_TOKEN_RE = /(https?:\/\/[^\s)）\]]+)/g;
 
+function formatDuration(ms: number): string {
+  if (ms < 1000) return `${Math.max(0, Math.round(ms))}ms`;
+  return `${(ms / 1000).toFixed(2)}s`;
+}
+
 function renderCitationContent(text: string): React.ReactNode {
   const parts = text.split(URL_TOKEN_RE);
   return parts.map((part, idx) => {
@@ -201,6 +206,8 @@ export const AgentWorkspace: React.FC<AgentWorkspaceProps> = ({
 
     const controller = new AbortController();
     abortRef.current = controller;
+    const requestStartedAt = performance.now();
+    let lastStepAt = requestStartedAt;
 
     try {
       await streamCareMateChat(
@@ -218,6 +225,9 @@ export const AgentWorkspace: React.FC<AgentWorkspaceProps> = ({
         },
         {
           onStatus: (statusText, citations) => {
+            const now = performance.now();
+            const stepMs = Math.round(now - lastStepAt);
+            lastStepAt = now;
             setLiveStatus(statusText);
             if (citations.length > 0) setLiveCitations(citations);
             setTurns((prev) =>
@@ -225,7 +235,10 @@ export const AgentWorkspace: React.FC<AgentWorkspaceProps> = ({
                 t.id === assistantId
                   ? {
                     ...t,
-                    statusSteps: [...(t.statusSteps || []), statusText],
+                    statusSteps: [
+                      ...(t.statusSteps || []),
+                      `${statusText} (+${formatDuration(stepMs)})`,
+                    ],
                     citations: citations.length > 0 ? citations : t.citations,
                   }
                   : t,
@@ -233,6 +246,10 @@ export const AgentWorkspace: React.FC<AgentWorkspaceProps> = ({
             );
           },
           onResult: (result) => {
+            const totalMs =
+              typeof result.durationMs === 'number'
+                ? result.durationMs
+                : Math.round(performance.now() - requestStartedAt);
             setLiveCitations(result.citations);
             if (result.displayImages.length > 0) {
               setActiveGallery(result.displayImages);
@@ -241,7 +258,7 @@ export const AgentWorkspace: React.FC<AgentWorkspaceProps> = ({
               result.displayImages.length > 0
                 ? ` · 匹配 ${result.displayImages.length} 张书籍图鉴`
                 : '';
-            setLiveStatus(`诊断完成${imgSuffix}`);
+            setLiveStatus(`诊断完成 · 耗时 ${formatDuration(totalMs)}${imgSuffix}`);
             setTurns((prev) =>
               prev.map((t) =>
                 t.id === assistantId
@@ -253,6 +270,7 @@ export const AgentWorkspace: React.FC<AgentWorkspaceProps> = ({
                     safetyWarnings: result.safetyWarnings,
                     routeMode: result.routeMode,
                     topScore: result.topScore,
+                    durationMs: totalMs,
                   }
                   : t,
               ),
@@ -454,6 +472,14 @@ export const AgentWorkspace: React.FC<AgentWorkspaceProps> = ({
                         <span className="font-semibold text-[#1E4D3B]">CareMate Agent</span>
                         <span aria-hidden="true">·</span>
                         <span className="font-mono tabular-nums">{turn.timestamp}</span>
+                        {typeof turn.durationMs === 'number' && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono tabular-nums text-[#0F6B73]">
+                              耗时 {formatDuration(turn.durationMs)}
+                            </span>
+                          </>
+                        )}
                         {typeof turn.topScore === 'number' && turn.topScore > 0 && (
                           <>
                             <span aria-hidden="true">·</span>

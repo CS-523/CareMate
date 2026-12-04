@@ -28,6 +28,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -371,6 +372,76 @@ def update_settings(payload: Dict[str, Any]) -> Dict[str, Any]:
     return {"ok": True, "settings": RUNTIME_SETTINGS}
 
 
+def _probe_openai_endpoint(
+    base_url: str,
+    expected_models: List[tuple[str, str]],
+    timeout: float = 4.0,
+) -> Dict[str, Any]:
+    """探测 OpenAI 兼容服务端点（/models）连通性与模型名是否存在。"""
+    clean_url = (base_url or "").strip().rstrip("/")
+    if not clean_url:
+        return {"ok": False, "latencyMs": 0, "error": "未填写服务地址", "availableModels": [], "missingModels": []}
+    parsed = urllib.parse.urlparse(clean_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return {"ok": False, "latencyMs": 0, "error": "服务地址需为 http:// 或 https://", "availableModels": [], "missingModels": []}
+
+    models_url = f"{clean_url}/models"
+    t0 = time.perf_counter()
+    try:
+        req = urllib.request.Request(models_url, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="ignore")
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        data = json.loads(raw) if raw.strip() else {}
+        items = data.get("data") if isinstance(data, dict) else []
+        available = [
+            str(m.get("id"))
+            for m in (items or [])
+            if isinstance(m, dict) and m.get("id")
+        ]
+        missing = [
+            f"{label}（{name}）"
+            for label, name in expected_models
+            if name and available and name not in available
+        ]
+        return {
+            "ok": True,
+            "latencyMs": latency_ms,
+            "availableModels": available[:20],
+            "missingModels": missing,
+        }
+    except Exception as exc:
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        return {
+            "ok": False,
+            "latencyMs": latency_ms,
+            "error": str(exc),
+            "availableModels": [],
+            "missingModels": [],
+        }
+
+
+@app.post("/api/settings/test-endpoints")
+def test_model_endpoints(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """检测 LLM / VLM 与 Embedding 端点的连通性及模型名称是否匹配。"""
+    llm_res = _probe_openai_endpoint(
+        str(payload.get("llmEndpoint") or ""),
+        [
+            ("主推理模型", str(payload.get("llmModel") or "").strip()),
+            ("VLM 模型", str(payload.get("vlmModel") or "").strip()),
+        ],
+    )
+    emb_res = _probe_openai_endpoint(
+        str(payload.get("embeddingEndpoint") or ""),
+        [("Embedding 模型", str(payload.get("embeddingModel") or "").strip())],
+    )
+    return {
+        "ok": bool(llm_res["ok"] and emb_res["ok"]),
+        "llm": llm_res,
+        "embedding": emb_res,
+    }
+
+
 def _format_kb_record(col_key: str, rid: str, doc: Any, meta: Any) -> Dict[str, Any]:
     m = meta or {}
     dom = m.get("domain") if m.get("domain") in ("fish", "flower") else "fish"
@@ -612,6 +683,7 @@ def chat_stream(req: ChatStreamRequest):
             f.write(base64.b64decode(b64_data))
 
     def event_gen():
+        t_start = time.perf_counter()
         try:
             for event in RUNTIME.run_deterministic_events(
                 text=req.text,
@@ -626,6 +698,7 @@ def chat_stream(req: ChatStreamRequest):
                         "kind": "status",
                         "text": event.get("text", ""),
                         "citations": list(event.get("citations") or []),
+                        "elapsedMs": int((time.perf_counter() - t_start) * 1000),
                     }
                     yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
                 elif event.get("kind") == "result":
@@ -646,6 +719,7 @@ def chat_stream(req: ChatStreamRequest):
                                 "kind": "status",
                                 "text": f"④ 联网工具 {action}({action_input})",
                                 "citations": list(res.citations or []),
+                                "elapsedMs": int((time.perf_counter() - t_start) * 1000),
                             }
                             yield f"data: {json.dumps(trace_payload, ensure_ascii=False)}\n\n"
                     images = []
@@ -660,6 +734,7 @@ def chat_stream(req: ChatStreamRequest):
                                 "domain": req.domain if req.domain in ("fish", "flower") else "fish",
                                 "score": float(im.get("score", 0.0)),
                             })
+                    duration_ms = int((time.perf_counter() - t_start) * 1000)
                     payload = {
                         "kind": "result",
                         "result": {
@@ -668,6 +743,7 @@ def chat_stream(req: ChatStreamRequest):
                             "displayImages": images,
                             "safetyWarnings": list(getattr(res, "safety_warnings", []) or []),
                             "routeMode": mode_val,
+                            "durationMs": duration_ms,
                         },
                     }
                     yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"

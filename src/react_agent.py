@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 # LLM 协议：输入 OpenAI 风格消息列表，返回文本
 LLMFn = Callable[[List[Dict[str, str]]], str]
 
-_OBSERVATION_MAX_CHARS = 2000
+_OBSERVATION_MAX_CHARS = 6000
 _REASON_MAX_CHARS = 120
 # 日志中长文本（query / 模型原始输出 / 工具参数）的截断长度
 _LOG_FIELD_MAX_CHARS = 500

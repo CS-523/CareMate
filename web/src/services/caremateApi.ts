@@ -305,6 +305,59 @@ export async function syncSettingsToFastapi(
   }
 }
 
+export interface EndpointProbeResult {
+  ok: boolean;
+  latencyMs: number;
+  error?: string;
+  availableModels: string[];
+  missingModels: string[];
+}
+
+export async function testModelEndpoints(
+  settings: CareMateSettings,
+  sameOriginFastapi?: boolean,
+): Promise<{
+  ok: boolean;
+  message?: string;
+  llm?: EndpointProbeResult;
+  embedding?: EndpointProbeResult;
+}> {
+  const base = await resolveFastapiBaseWithProbe(settings, sameOriginFastapi);
+  if (base === null) {
+    return {
+      ok: false,
+      message: '当前为预览模式，请先连接或启动 FastAPI 后端后再测试模型端点。',
+    };
+  }
+  try {
+    const resp = await fetch(`${base}/api/settings/test-endpoints`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        llmEndpoint: settings.llmEndpoint,
+        llmModel: settings.llmModel,
+        vlmModel: settings.vlmModel,
+        embeddingEndpoint: settings.embeddingEndpoint,
+        embeddingModel: settings.embeddingModel,
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!resp.ok) {
+      return { ok: false, message: `测试请求失败（HTTP ${resp.status}）` };
+    }
+    return (await resp.json()) as {
+      ok: boolean;
+      llm?: EndpointProbeResult;
+      embedding?: EndpointProbeResult;
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      message: err instanceof Error ? err.message : '无法连接 FastAPI 后端执行端点检测',
+    };
+  }
+}
+
 export async function searchBilibili(
   keyword: string,
   order: string,
@@ -496,7 +549,7 @@ export async function uploadBookToFastapi(
 }
 
 export interface StreamCallbacks {
-  onStatus: (text: string, citations: string[]) => void;
+  onStatus: (text: string, citations: string[], elapsedMs?: number) => void;
   onResult: (result: {
     answer: string;
     citations: string[];
@@ -504,6 +557,7 @@ export interface StreamCallbacks {
     safetyWarnings: string[];
     routeMode?: 'direct_rag' | 'web_react' | 'cautious' | 'fastapi_live';
     topScore?: number;
+    durationMs?: number;
   }) => void;
   onError: (message: string) => void;
 }
@@ -597,7 +651,7 @@ export async function streamCareMateChat(
       try {
         const parsed = JSON.parse(line.slice(6));
         if (parsed.kind === 'status') {
-          callbacks.onStatus(parsed.text || '', parsed.citations || []);
+          callbacks.onStatus(parsed.text || '', parsed.citations || [], parsed.elapsedMs);
         } else if (parsed.kind === 'result' && parsed.result) {
           const result = parsed.result;
           if (Array.isArray(result.displayImages)) {

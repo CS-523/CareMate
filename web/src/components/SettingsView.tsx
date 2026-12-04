@@ -11,8 +11,10 @@ import {
 } from 'lucide-react';
 import { DEFAULT_SETTINGS } from '../data/seedData';
 import {
+  EndpointProbeResult,
   hasBiliCredentials,
   syncSettingsToFastapi,
+  testModelEndpoints,
 } from '../services/caremateApi';
 import {
   BackendHealthStatus,
@@ -43,6 +45,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [draft, setDraft] = useState<CareMateSettings>(settings);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [testingModels, setTestingModels] = useState(false);
+  const [modelProbe, setModelProbe] = useState<{
+    ok: boolean;
+    message?: string;
+    llm?: EndpointProbeResult;
+    embedding?: EndpointProbeResult;
+  } | null>(null);
   const [feedback, setFeedback] = useState('');
 
   const handleSave = async () => {
@@ -66,6 +75,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     onUpdateSettings(draft);
     await onTestHealth(draft);
     setTesting(false);
+  };
+
+  const handleTestModelEndpoints = async () => {
+    setTestingModels(true);
+    setModelProbe(null);
+    const res = await testModelEndpoints(draft, health.sameOriginFastapi);
+    setModelProbe(res);
+    setTestingModels(false);
   };
 
   const toggleCrawler = (id: CareMateSettings['crawlers'][number]['id']) => {
@@ -248,11 +265,69 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
       {/* Section 2: Local Self-Hosted Models & Vector Endpoints */}
       <section className="bg-white border border-[#E2DDD3] rounded-xl p-5 space-y-4">
-        <div className="pb-3 border-b border-[#EFECE5]">
+        <div className="pb-3 border-b border-[#EFECE5] flex flex-wrap items-center justify-between gap-3">
           <h3 className="text-sm font-semibold text-[#1B2420]">
             02. 本地自部署小模型与向量服务参数
           </h3>
+          <button
+            type="button"
+            onClick={handleTestModelEndpoints}
+            disabled={testingModels}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#1B2420] bg-white border border-[#D8D1C4] hover:bg-[#EFECE5] disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${testingModels ? 'animate-spin' : ''}`} />
+            <span>{testingModels ? '检测中…' : '测试模型连通'}</span>
+          </button>
         </div>
+
+        {modelProbe && (
+          <div
+            className={`p-3 rounded-lg border text-xs space-y-1.5 ${
+              modelProbe.ok &&
+              !modelProbe.llm?.missingModels.length &&
+              !modelProbe.embedding?.missingModels.length
+                ? 'bg-[#EEF6F1] border-[#BFD9C9] text-[#164A32]'
+                : 'bg-[#FEF7EC] border-[#E7C99B] text-[#7C4A12]'
+            }`}
+          >
+            {modelProbe.message ? (
+              <p>{modelProbe.message}</p>
+            ) : (
+              <>
+                {modelProbe.llm && (
+                  <p>
+                    <span className="font-semibold">LLM / VLM 端点：</span>
+                    {modelProbe.llm.ok ? (
+                      <>
+                        连通（<span className="font-mono">{modelProbe.llm.latencyMs}ms</span>）
+                        {modelProbe.llm.missingModels.length > 0
+                          ? ` · ⚠️ 服务端未匹配到：${modelProbe.llm.missingModels.join('、')}（可用：${modelProbe.llm.availableModels.join('、')}）`
+                          : ' · 模型名称已匹配'}
+                      </>
+                    ) : (
+                      `连接失败（${modelProbe.llm.error || '未知错误'}）`
+                    )}
+                  </p>
+                )}
+                {modelProbe.embedding && (
+                  <p>
+                    <span className="font-semibold">Embedding 端点：</span>
+                    {modelProbe.embedding.ok ? (
+                      <>
+                        连通（<span className="font-mono">{modelProbe.embedding.latencyMs}ms</span>）
+                        {modelProbe.embedding.missingModels.length > 0
+                          ? ` · ⚠️ 服务端未匹配到：${modelProbe.embedding.missingModels.join('、')}（可用：${modelProbe.embedding.availableModels.join('、')}）`
+                          : ' · 模型名称已匹配'}
+                      </>
+                    ) : (
+                      `连接失败（${modelProbe.embedding.error || '未知错误'}）`
+                    )}
+                  </p>
+                )}
+              </>
+            )}
+          </div>
+        )}
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div>

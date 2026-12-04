@@ -18,20 +18,22 @@ from ..react_agent import ChatLLM, LLMFn, ReActAgent, Tool
 from .prompts import compose_system_prompt
 from .registry import DomainBundle
 
-# 联网兜底专用前言：本地已确定性检索且未命中，引导走联网、勿重复本地检索
+# 联网兜底专用前言：本地已预先检索，由模型自行判断是否足够或需要联网补充
 WEB_FALLBACK_PREAMBLE = (
-    "【本轮情况】系统已先用本地书籍知识库做过确定性检索，确认未高置信命中；"
-    "随问题附上的只是弱相关片段，不要据此直接下结论，也不要再调用 "
-    "search_text / search_image 重复本地检索。\n"
-    "请优先使用 web_search / web_deep_search 联网查询权威资料，"
-    "需要时用 read_webpage 深读原文，给出可执行步骤。"
+    "【本轮情况】系统已先用本地书籍知识库做过初步检索并附在下方；"
+    "请先评估本地检索结果与图片识别信息是否足以准确回答用户问题："
+    "若已充分覆盖且特征吻合，可直接给出 Final Answer，无需多余工具调用；"
+    "若本地资料未覆盖、仅弱相关或与客观特征矛盾，请使用 web_search / web_deep_search 联网查询权威资料，"
+    "需要时用 read_webpage 深读原文（不要重复调用 search_text）。\n"
+    "【识图核对原则】图片识别候选名仅供参考，切勿盲从排名第一的候选；"
+    "若检索到的物种特征与图片客观描述存在冲突，必须推翻冲突候选并换用客观形态特征词重新检索，严禁强行圆场。"
 )
 
 # 搜索/检索类工具合计调用上限，避免小模型反复换词空转
 _SEARCH_LIMITS = {r"^(search_text|search_image|web_search|web_deep_search)$": 3}
 
 
-_MAX_HISTORY_CHARS = 2000
+_MAX_HISTORY_CHARS = 4000
 
 
 def _clip_history(history_text: str, max_chars: int = _MAX_HISTORY_CHARS) -> str:
@@ -95,8 +97,9 @@ def direct_answer(
     if "【百度图像识别结果" in (evidence or ""):
         system_parts.append(
             "请基于本轮参考资料回答当前用户问题：给出可执行步骤，关键论断用括号标注书名或百科来源；"
-            "资料中包含【百度图像识别结果】时，请结合其高置信物种定种、完整百科资料与书籍资料综合判断，"
-            "不要仅因小模型视觉描述漏检微小特征而轻易推翻。资料中没有的内容不要编造。直接输出回答正文。"
+            "资料中包含【百度图像识别结果】时，请将所有候选物种作为参考并与图片客观形态特征、书籍资料交叉印证；"
+            "若某候选物种的特征与图片可见特征存在明显冲突，应以客观特征为准并推翻冲突候选，不要强行附和。"
+            "资料中没有的内容不要编造。直接输出回答正文。"
         )
     else:
         system_parts.append(

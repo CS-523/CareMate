@@ -28,6 +28,7 @@ export interface ChatTurn {
   safetyWarnings?: string[];
   routeMode?: 'direct_rag' | 'web_react' | 'cautious' | 'fastapi_live';
   topScore?: number;
+  durationMs?: number;
   savedToKb?: boolean;
 }
 

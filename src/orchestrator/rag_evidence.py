@@ -83,16 +83,13 @@ def gather_text_evidence(
     top = hits[0].score
     covered = is_confident_coverage(hits, question)
     if covered:
-        head = (f"【知识库检索结果】已高置信命中（最高相关度 {top:.2f}，"
-                f"阈值 {TEXT_STRONG_SCORE:.2f}）：")
-        candidates = [h for h in hits if h.score >= TEXT_STRONG_SCORE] or hits[:3]
-        shown = pack_evidence_hits(candidates, max_chars=2400)
+        head = (f"【知识库检索结果】最高相关度 {top:.2f}（参考阈值 {TEXT_STRONG_SCORE:.2f}）：")
+        shown = pack_evidence_hits(hits, max_chars=5000)
     else:
-        head = (f"【知识库检索结果】未高置信命中（最高相关度仅 {top:.2f}，"
-                f"阈值 {TEXT_STRONG_SCORE:.2f}），知识库可能未覆盖该问题。"
-                "请判断下列片段是否真正回答了问题：只是别的物种/疾病或泛泛沾边时，"
+        head = (f"【知识库检索结果】最高相关度 {top:.2f}（参考阈值 {TEXT_STRONG_SCORE:.2f}），"
+                "请自行判断下列原始片段是否真正覆盖问题：若只是别的物种/疾病或泛泛沾边，"
                 "请联网搜索，不要直接据此下结论。")
-        shown = pack_evidence_hits(hits[:3], max_chars=1800)
+        shown = pack_evidence_hits(hits, max_chars=5000)
 
     blocks = [head]
     for i, hit in enumerate(shown, 1):
