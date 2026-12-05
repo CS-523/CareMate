@@ -113,7 +113,8 @@ export default function App() {
 
   useEffect(() => {
     try {
-      window.localStorage.setItem(LS_SETTINGS_KEY, JSON.stringify(settings));
+      const { baiduApiKey: _ak, baiduSecretKey: _sk, baiduBearerToken: _bt, ...persistable } = settings;
+      window.localStorage.setItem(LS_SETTINGS_KEY, JSON.stringify(persistable));
     } catch {
       // ignore quota errors
     }
@@ -283,34 +284,7 @@ export default function App() {
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const isActive = activeTab === item.id;
-            const handleInspectCitation = (citation: string) => {
-    const imgMatch = citation.match(/《([^》]+)》图片\s*·\s*第\s*(\d+)\s*页/);
-    if (imgMatch) {
-      const shortBook = imgMatch[1].split(/[_\s]/)[0].trim();
-      setKbJumpTarget({
-        query: `${shortBook} 第 ${imgMatch[2]} 页`.trim(),
-        collection: 'images',
-        nonce: Date.now(),
-      });
-      setActiveTab('kb');
-      return;
-    }
-    const clean = citation.replace(/[《》]/g, ' ').trim();
-    const parts = clean.split('>');
-    const lastSeg = parts[parts.length - 1]
-      .split('·')[0]
-      .replace(/^\d+[\s、.]*/, '')
-      .replace(/[?？]+$/, '')
-      .trim();
-    setKbJumpTarget({
-      query: lastSeg || clean,
-      collection: 'text_chunks',
-      nonce: Date.now(),
-    });
-    setActiveTab('kb');
-  };
-
-  return (
+            return (
               <button
                 key={item.id}
                 type="button"
@@ -350,7 +324,10 @@ export default function App() {
           <div className="pt-2 text-[11px] text-[#5A6760] flex items-center justify-between">
             <span>知识库总量</span>
             <span className="font-mono tabular-nums font-medium text-[#1B2420]">
-              {kbItems.length} 条
+              {health.mode === 'fastapi' && health.connected
+                ? health.stats.textChunks + health.stats.images + health.stats.videoSegments
+                : kbItems.length}{' '}
+              条
             </span>
           </div>
         </div>
@@ -381,34 +358,7 @@ export default function App() {
               {NAV_ITEMS.map((item) => {
                 const Icon = item.icon;
                 const isActive = activeTab === item.id;
-                const handleInspectCitation = (citation: string) => {
-    const imgMatch = citation.match(/《([^》]+)》图片\s*·\s*第\s*(\d+)\s*页/);
-    if (imgMatch) {
-      const shortBook = imgMatch[1].split(/[_\s]/)[0].trim();
-      setKbJumpTarget({
-        query: `${shortBook} 第 ${imgMatch[2]} 页`.trim(),
-        collection: 'images',
-        nonce: Date.now(),
-      });
-      setActiveTab('kb');
-      return;
-    }
-    const clean = citation.replace(/[《》]/g, ' ').trim();
-    const parts = clean.split('>');
-    const lastSeg = parts[parts.length - 1]
-      .split('·')[0]
-      .replace(/^\d+[\s、.]*/, '')
-      .replace(/[?？]+$/, '')
-      .trim();
-    setKbJumpTarget({
-      query: lastSeg || clean,
-      collection: 'text_chunks',
-      nonce: Date.now(),
-    });
-    setActiveTab('kb');
-  };
-
-  return (
+                return (
                   <button
                     key={item.id}
                     type="button"

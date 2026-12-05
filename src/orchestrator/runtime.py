@@ -178,7 +178,10 @@ class AgentRuntime:
             self._web_bundles[domain_ids] = self.build_bundle(
                 list(domain_ids), include_web=True
             )
-        return build_web_react_agent(self._web_bundles[domain_ids], llm=self.llm)
+        agent = build_web_react_agent(self._web_bundles[domain_ids], llm=self.llm)
+        if hasattr(agent, "max_iterations"):
+            agent.max_iterations = self._react.max_iterations
+        return agent
 
     # ------------------------------------------------------------------ #
     # CLI 路径：意图路由 → ReAct 策略 → 记忆/档案回写
@@ -244,7 +247,16 @@ class AgentRuntime:
         domain_ids = [domain] if domain else []
         bundle = self.build_bundle(domain_ids, include_web=allow_web)
         req = AgentRequest(text=text, session_id=session_id)
-        decision = RouteDecision(domains=list(domain_ids))
+        rule_decision = IntentRouter(llm=None, use_llm=False).route(text)
+        decision = RouteDecision(
+            domains=list(domain_ids) if domain_ids else list(rule_decision.domains),
+            intent=rule_decision.intent,
+            complexity=rule_decision.complexity,
+            risk=rule_decision.risk,
+            confidence=rule_decision.confidence,
+            source="rule",
+            rationale=rule_decision.rationale,
+        )
         web_factory = (
             (lambda: self._get_web_agent(tuple(domain_ids))) if allow_web else None
         )

@@ -28,6 +28,7 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -48,7 +49,7 @@ from pydantic import BaseModel  # noqa: E402
 from src.log_setup import configure_logging  # noqa: E402
 from src.orchestrator import AgentRuntime, GRADIO_ENTRY  # noqa: E402
 from src.rag_retriever import _resolve_image_path  # noqa: E402
-from src.react_agent import ChatLLM  # noqa: E402
+from src.react_agent import ChatLLM, ModelCandidate, _DEFAULT_CANDIDATES  # noqa: E402
 
 configure_logging()
 logger = logging.getLogger(__name__)
@@ -96,6 +97,170 @@ RUNTIME_SETTINGS: Dict[str, Any] = {
     "defaultChunkTokens": 512,
     "enableMineruOcr": False,
 }
+
+RUNTIME_SETTINGS_PATH = DATA_ROOT / "runtime_settings.json"
+_SETTINGS_SECRET_KEYS = {"baiduApiKey", "baiduSecretKey", "baiduBearerToken"}
+
+_BILI_ASR_CACHE: Dict[tuple, tuple[float, List[Dict[str, Any]]]] = {}
+_BILI_ASR_CACHE_LOCK = threading.Lock()
+_BILI_ASR_CACHE_TTL_SEC = 1800.0
+_BILI_ASR_CACHE_MAX_ITEMS = 20
+
+
+def _resolve_asr_models_root() -> Path:
+    from script.process_videos import DEFAULT_MODELSCOPE_MODELS_DIR
+
+    raw = str(RUNTIME_SETTINGS.get("asrModelsRoot") or "").strip()
+    return Path(raw) if raw else DEFAULT_MODELSCOPE_MODELS_DIR
+
+
+def _apply_runtime_settings(payload: Dict[str, Any]) -> None:
+    """将运行时设置同步到环境变量、检索阈值与 AgentRuntime。"""
+    from src import rag_retriever
+    from src.orchestrator import rag_evidence
+
+    if "baiduApiKey" in payload:
+        ak_val = str(payload["baiduApiKey"] or "").strip()
+        if ak_val:
+            os.environ["BAIDU_API_KEY"] = ak_val
+        else:
+            os.environ.pop("BAIDU_API_KEY", None)
+    if "baiduSecretKey" in payload:
+        sk_val = str(payload["baiduSecretKey"] or "").strip()
+        if sk_val:
+            os.environ["BAIDU_SECRET_KEY"] = sk_val
+        else:
+            os.environ.pop("BAIDU_SECRET_KEY", None)
+    if "baiduBearerToken" in payload:
+        token_val = str(payload["baiduBearerToken"] or "").strip()
+        if token_val:
+            os.environ["BAIDU_IMAGE_BEARER_TOKEN"] = token_val
+        else:
+            os.environ.pop("BAIDU_IMAGE_BEARER_TOKEN", None)
+
+    if "textStrongScore" in payload:
+        strong = float(payload["textStrongScore"])
+        rag_retriever.TEXT_STRONG_SCORE = strong
+        rag_evidence.TEXT_STRONG_SCORE = strong
+    if "textWeakScore" in payload:
+        rag_retriever.TEXT_WEAK_SCORE = float(payload["textWeakScore"])
+    if "topK" in payload:
+        rag_evidence.DEFAULT_TEXT_TOP_K = max(1, min(15, int(payload["topK"])))
+    if "maxIterations" in payload:
+        max_iter = max(1, min(20, int(payload["maxIterations"])))
+        RUNTIME._react.max_iterations = max_iter
+    if "embeddingEndpoint" in payload or "embeddingModel" in payload:
+        emb_endpoint = str(RUNTIME_SETTINGS.get("embeddingEndpoint") or "http://localhost:8002/v1").strip()
+        emb_model = str(RUNTIME_SETTINGS.get("embeddingModel") or "Qwen3-Embedding-0.6B").strip()
+        if emb_endpoint:
+            os.environ["EMBEDDING_BASE_URL"] = emb_endpoint
+        if emb_model:
+            os.environ["EMBEDDING_MODEL"] = emb_model
+        rag_retriever.RAGRetriever.shared()._text_embedder = None
+    if "llmModel" in payload or "llmEndpoint" in payload:
+        llm_model = str(RUNTIME_SETTINGS.get("llmModel") or "Qwen3-VL-4B-Instruct").strip()
+        llm_endpoint = str(RUNTIME_SETTINGS.get("llmEndpoint") or "http://localhost:8001/v1").strip()
+        if llm_model and llm_endpoint:
+            candidates = [ModelCandidate(name=llm_model, base_url=llm_endpoint)]
+            for name, url in _DEFAULT_CANDIDATES:
+                if name != llm_model or url != llm_endpoint:
+                    candidates.append(ModelCandidate(name=name, base_url=url))
+            RUNTIME.llm = ChatLLM(
+                models=candidates,
+                max_tokens=1024,
+                timeout=120,
+            )
+            RUNTIME.router.llm = RUNTIME.llm
+    if "vlmModel" in payload:
+        vlm_model = str(payload["vlmModel"] or "").strip()
+        if vlm_model:
+            os.environ["VLM_DESCRIBE_MODEL"] = vlm_model
+    if "llmEndpoint" in payload:
+        llm_endpoint = str(payload["llmEndpoint"] or "").strip()
+        if llm_endpoint:
+            os.environ["VLM_DESCRIBE_BASE_URL"] = llm_endpoint
+    if "asrModelsRoot" in payload:
+        asr_root = str(payload["asrModelsRoot"] or "").strip()
+        if asr_root:
+            os.environ["MODELSCOPE_CACHE_MODELS"] = asr_root
+        else:
+            os.environ.pop("MODELSCOPE_CACHE_MODELS", None)
+
+
+def _load_persisted_settings() -> None:
+    if not RUNTIME_SETTINGS_PATH.is_file():
+        return
+    try:
+        saved = json.loads(RUNTIME_SETTINGS_PATH.read_text(encoding="utf-8"))
+        if isinstance(saved, dict):
+            safe_saved = {k: v for k, v in saved.items() if k not in _SETTINGS_SECRET_KEYS}
+            RUNTIME_SETTINGS.update(safe_saved)
+            _apply_runtime_settings(safe_saved)
+    except Exception as exc:
+        logger.warning("加载持久化设置失败: %s", exc)
+
+
+def _save_persisted_settings() -> None:
+    try:
+        RUNTIME_SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        safe_data = {k: v for k, v in RUNTIME_SETTINGS.items() if k not in _SETTINGS_SECRET_KEYS}
+        RUNTIME_SETTINGS_PATH.write_text(
+            json.dumps(safe_data, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception as exc:
+        logger.warning("持久化设置失败: %s", exc)
+
+
+_load_persisted_settings()
+
+
+def _get_bili_subtitles_with_asr(
+    bvid: str,
+    subs: List[Dict[str, Any]],
+    cookie: str = "",
+) -> tuple[List[Dict[str, Any]], bool]:
+    """若原 CC 字幕有效直接返回；否则复用短期缓存或执行一次离线 FunASR 转写。"""
+    from script.process_videos import (
+        has_meaningful_subtitles,
+        transcribe_bilibili_with_funasr,
+    )
+
+    if has_meaningful_subtitles(subs):
+        return subs, False
+
+    models_root = _resolve_asr_models_root()
+    asr_model = str(RUNTIME_SETTINGS.get("asrModel") or "")
+    vad_model = str(RUNTIME_SETTINGS.get("vadModel") or "")
+    punc_model = str(RUNTIME_SETTINGS.get("puncModel") or "")
+    cache_key = (bvid, str(models_root), asr_model, vad_model, punc_model)
+
+    now = time.monotonic()
+    with _BILI_ASR_CACHE_LOCK:
+        cached = _BILI_ASR_CACHE.get(cache_key)
+        if cached and now - cached[0] < _BILI_ASR_CACHE_TTL_SEC:
+            return [dict(item) for item in cached[1]], True
+
+    try:
+        asr_subs = transcribe_bilibili_with_funasr(
+            bvid,
+            cookie=cookie,
+            models_root=models_root,
+            asr_model_name=asr_model,
+            vad_model_name=vad_model,
+            punc_model_name=punc_model,
+            release_vram=True,
+        )
+        if asr_subs:
+            with _BILI_ASR_CACHE_LOCK:
+                if len(_BILI_ASR_CACHE) >= _BILI_ASR_CACHE_MAX_ITEMS:
+                    oldest_key = min(_BILI_ASR_CACHE, key=lambda k: _BILI_ASR_CACHE[k][0])
+                    _BILI_ASR_CACHE.pop(oldest_key, None)
+                _BILI_ASR_CACHE[cache_key] = (time.monotonic(), [dict(item) for item in asr_subs])
+            return asr_subs, True
+    except Exception as exc:
+        logger.warning("离线 FunASR 转写 %s 失败，回退原字幕: %s", bvid, exc)
+    return subs, False
 
 _BILI_HEADERS = {
     "User-Agent": (
@@ -241,14 +406,11 @@ def health() -> Dict[str, Any]:
     asr_pipeline: Dict[str, Any] = {"ready": False, "modelsRoot": "", "components": []}
     try:
         from script.process_videos import (
-            DEFAULT_MODELSCOPE_MODELS_DIR,
             _FUNASR_MODEL_DIRS,
             _resolve_local_model_dir,
         )
 
-        models_root = Path(
-            str(RUNTIME_SETTINGS.get("asrModelsRoot") or DEFAULT_MODELSCOPE_MODELS_DIR)
-        )
+        models_root = _resolve_asr_models_root()
         comps = []
         all_ready = True
         for role_key, role_label, setting_key, default_folder in [
@@ -300,73 +462,11 @@ def get_settings() -> Dict[str, Any]:
 
 @app.post("/api/settings")
 def update_settings(payload: Dict[str, Any]) -> Dict[str, Any]:
-    secret_keys = {"baiduApiKey", "baiduSecretKey", "baiduBearerToken"}
-    safe_payload = {k: v for k, v in payload.items() if k not in secret_keys}
+    safe_payload = {k: v for k, v in payload.items() if k not in _SETTINGS_SECRET_KEYS}
     RUNTIME_SETTINGS.update(safe_payload)
     try:
-        from src import rag_retriever
-        from src.orchestrator import rag_evidence
-
-        if "baiduApiKey" in payload:
-            ak_val = str(payload["baiduApiKey"] or "").strip()
-            if ak_val:
-                os.environ["BAIDU_API_KEY"] = ak_val
-            else:
-                os.environ.pop("BAIDU_API_KEY", None)
-        if "baiduSecretKey" in payload:
-            sk_val = str(payload["baiduSecretKey"] or "").strip()
-            if sk_val:
-                os.environ["BAIDU_SECRET_KEY"] = sk_val
-            else:
-                os.environ.pop("BAIDU_SECRET_KEY", None)
-        if "baiduBearerToken" in payload:
-            token_val = str(payload["baiduBearerToken"] or "").strip()
-            if token_val:
-                os.environ["BAIDU_IMAGE_BEARER_TOKEN"] = token_val
-            else:
-                os.environ.pop("BAIDU_IMAGE_BEARER_TOKEN", None)
-
-        if "textStrongScore" in payload:
-            strong = float(payload["textStrongScore"])
-            rag_retriever.TEXT_STRONG_SCORE = strong
-            rag_evidence.TEXT_STRONG_SCORE = strong
-        if "textWeakScore" in payload:
-            rag_retriever.TEXT_WEAK_SCORE = float(payload["textWeakScore"])
-        if "topK" in payload:
-            rag_evidence.DEFAULT_TEXT_TOP_K = max(1, min(15, int(payload["topK"])))
-        if "maxIterations" in payload:
-            max_iter = max(1, min(20, int(payload["maxIterations"])))
-            RUNTIME._react.max_iterations = max_iter
-        if "embeddingEndpoint" in payload or "embeddingModel" in payload:
-            emb_endpoint = str(RUNTIME_SETTINGS.get("embeddingEndpoint") or "http://localhost:8002/v1").strip()
-            emb_model = str(RUNTIME_SETTINGS.get("embeddingModel") or "Qwen3-Embedding-0.6B").strip()
-            if emb_endpoint:
-                os.environ["EMBEDDING_BASE_URL"] = emb_endpoint
-            if emb_model:
-                os.environ["EMBEDDING_MODEL"] = emb_model
-            rag_retriever.RAGRetriever.shared()._text_embedder = None
-        if "llmModel" in payload or "llmEndpoint" in payload:
-            llm_model = str(RUNTIME_SETTINGS.get("llmModel") or "Qwen3-VL-4B-Instruct").strip()
-            llm_endpoint = str(RUNTIME_SETTINGS.get("llmEndpoint") or "http://localhost:8001/v1").strip()
-            if llm_model and llm_endpoint:
-                RUNTIME.llm = ChatLLM(
-                    models=llm_model,
-                    base_url=llm_endpoint,
-                    max_tokens=1024,
-                    timeout=120,
-                )
-        if "vlmModel" in payload:
-            vlm_model = str(payload["vlmModel"] or "").strip()
-            if vlm_model:
-                os.environ["VLM_DESCRIBE_MODEL"] = vlm_model
-        if "llmEndpoint" in payload:
-            llm_endpoint = str(payload["llmEndpoint"] or "").strip()
-            if llm_endpoint:
-                os.environ["VLM_DESCRIBE_BASE_URL"] = llm_endpoint
-        if "asrModelsRoot" in payload:
-            asr_root = str(payload["asrModelsRoot"] or "").strip()
-            if asr_root:
-                os.environ["MODELSCOPE_CACHE_MODELS"] = asr_root
+        _apply_runtime_settings(payload)
+        _save_persisted_settings()
     except Exception as exc:
         logger.warning("同步运行时参数失败: %s", exc)
     return {"ok": True, "settings": RUNTIME_SETTINGS}
@@ -543,8 +643,11 @@ def list_kb_items(
             clauses: List[Dict[str, Any]] = []
             if dom_filter:
                 clauses.append({"domain": dom_filter})
-            if c_key == "text_chunks" and collection == "crawled_notes":
-                clauses.append({"source_type": "web"})
+            if c_key == "text_chunks":
+                if collection == "crawled_notes":
+                    clauses.append({"source_type": "web"})
+                elif collection == "text_chunks":
+                    clauses.append({"source_type": {"$ne": "web"}})
             if not clauses:
                 return None
             return clauses[0] if len(clauses) == 1 else {"$and": clauses}
@@ -616,42 +719,43 @@ def list_kb_items(
             except Exception as exc:
                 logger.warning("读取 collection %s 失败: %s", col_name, exc)
         else:
-            # collection == "all"：均衡返回各集合与领域，并计算真实总条数
-            per_col = max(6, limit // len(col_specs))
+            # collection == "all"：按集合顺序计算真实总数并连续分页切片
+            remaining_offset = offset
+            remaining_limit = limit
             for col_name, col_key in col_specs:
                 try:
                     col = client.get_collection(col_name)
                     where = _build_where(col_key)
                     if where:
-                        total += len((col.get(where=where, include=[]) or {}).get("ids") or [])
-                        got = col.get(
+                        col_total = len((col.get(where=where, include=[]) or {}).get("ids") or [])
+                    else:
+                        col_total = col.count()
+                    total += col_total
+                    if remaining_limit <= 0 or remaining_offset >= col_total:
+                        remaining_offset = max(0, remaining_offset - col_total)
+                        continue
+                    take = min(remaining_limit, col_total - remaining_offset)
+                    got = (
+                        col.get(
                             where=where,
-                            limit=per_col,
-                            offset=offset,
+                            limit=take,
+                            offset=remaining_offset,
                             include=["documents", "metadatas"],
                         )
-                        ids = got.get("ids") or []
-                        docs = got.get("documents") or []
-                        metas = got.get("metadatas") or []
-                    else:
-                        total += col.count()
-                        per_dom = max(3, per_col // 2)
-                        ids, docs, metas = [], [], []
-                        for dom_val in ("fish", "flower"):
-                            try:
-                                part = col.get(
-                                    where={"domain": dom_val},
-                                    limit=per_dom,
-                                    offset=offset,
-                                    include=["documents", "metadatas"],
-                                )
-                                ids.extend(part.get("ids") or [])
-                                docs.extend(part.get("documents") or [])
-                                metas.extend(part.get("metadatas") or [])
-                            except Exception:
-                                pass
+                        if where
+                        else col.get(
+                            limit=take,
+                            offset=remaining_offset,
+                            include=["documents", "metadatas"],
+                        )
+                    )
+                    ids = got.get("ids") or []
+                    docs = got.get("documents") or []
+                    metas = got.get("metadatas") or []
                     for rid, doc, meta in zip(ids, docs, metas):
                         records.append(_format_kb_record(col_key, str(rid), doc, meta))
+                    remaining_offset = 0
+                    remaining_limit -= len(ids)
                 except Exception:
                     continue
     except Exception as exc:
@@ -683,10 +787,23 @@ def chat_stream(req: ChatStreamRequest):
 
     temp_img_path: Optional[str] = None
     if req.image_base64:
-        b64_data = req.image_base64.split(",", 1)[1] if "," in req.image_base64 else req.image_base64
-        fd, temp_img_path = tempfile.mkstemp(suffix=".jpg")
+        header = ""
+        b64_data = req.image_base64
+        if "," in req.image_base64:
+            header, b64_data = req.image_base64.split(",", 1)
+        mime_match = re.search(r"image/([a-zA-Z0-9+.-]+)", header)
+        fmt = (mime_match.group(1).lower() if mime_match else "jpeg")
+        ext_map = {"jpeg": ".jpg", "jpg": ".jpg", "png": ".png", "webp": ".webp", "gif": ".gif"}
+        img_ext = ext_map.get(fmt, ".jpg")
+        try:
+            raw_img_bytes = base64.b64decode(b64_data, validate=False)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="无效的 Base64 图片数据") from exc
+        if len(raw_img_bytes) > 15 * 1024 * 1024:
+            raise HTTPException(status_code=400, detail="图片大小超过 15MB 限制")
+        fd, temp_img_path = tempfile.mkstemp(suffix=img_ext)
         with os.fdopen(fd, "wb") as f:
-            f.write(base64.b64decode(b64_data))
+            f.write(raw_img_bytes)
 
     def event_gen():
         t_start = time.perf_counter()
@@ -826,32 +943,13 @@ def bilibili_video_detail(
         raise HTTPException(status_code=400, detail="无效的 BV 号格式")
     from script.process_videos import (
         format_mmss,
-        has_meaningful_subtitles,
         segment_subtitles,
-        transcribe_bilibili_with_funasr,
     )
 
     cookie = _sanitize_cookie(x_bili_cookie)
     try:
         info = _fetch_bilibili_info_with_cookie(bvid, cookie=cookie)
-        subs = info["subtitles"]
-        used_asr = False
-        if not has_meaningful_subtitles(subs):
-            try:
-                asr_subs = transcribe_bilibili_with_funasr(
-                    bvid,
-                    cookie=cookie,
-                    models_root=Path(str(RUNTIME_SETTINGS.get("asrModelsRoot") or "")),
-                    asr_model_name=str(RUNTIME_SETTINGS.get("asrModel") or ""),
-                    vad_model_name=str(RUNTIME_SETTINGS.get("vadModel") or ""),
-                    punc_model_name=str(RUNTIME_SETTINGS.get("puncModel") or ""),
-                    release_vram=True,
-                )
-                if asr_subs:
-                    subs = asr_subs
-                    used_asr = True
-            except Exception as exc:
-                logger.warning("离线 FunASR 转写 %s 失败，回退原字幕: %s", bvid, exc)
+        subs, used_asr = _get_bili_subtitles_with_asr(bvid, info["subtitles"], cookie=cookie)
 
         raw_segs = segment_subtitles(
             subs,
@@ -987,34 +1085,15 @@ def ingest_bilibili_video(
         raise HTTPException(status_code=400, detail="无效的 BV 号")
     from script.process_videos import (
         DEFAULT_VIDEOS_DIR,
-        has_meaningful_subtitles,
         save_segments,
         segment_subtitles,
-        transcribe_bilibili_with_funasr,
     )
 
     safe_domain = "flower" if req.domain == "flower" else "fish"
     cookie = _sanitize_cookie(x_bili_cookie)
     try:
         info = _fetch_bilibili_info_with_cookie(req.bvid, cookie=cookie)
-        subs = info["subtitles"]
-        used_asr = False
-        if not has_meaningful_subtitles(subs):
-            try:
-                asr_subs = transcribe_bilibili_with_funasr(
-                    req.bvid,
-                    cookie=cookie,
-                    models_root=Path(str(RUNTIME_SETTINGS.get("asrModelsRoot") or "")),
-                    asr_model_name=str(RUNTIME_SETTINGS.get("asrModel") or ""),
-                    vad_model_name=str(RUNTIME_SETTINGS.get("vadModel") or ""),
-                    punc_model_name=str(RUNTIME_SETTINGS.get("puncModel") or ""),
-                    release_vram=True,
-                )
-                if asr_subs:
-                    subs = asr_subs
-                    used_asr = True
-            except Exception as exc:
-                logger.warning("离线 FunASR 转写 %s 失败，回退原字幕: %s", req.bvid, exc)
+        subs, _used_asr = _get_bili_subtitles_with_asr(req.bvid, info["subtitles"], cookie=cookie)
 
         segments = segment_subtitles(
             subs,
@@ -1071,10 +1150,23 @@ async def upload_book(
     raw_dir = (DATA_ROOT / safe_domain).resolve()
     raw_dir.mkdir(parents=True, exist_ok=True)
     safe_name = Path(file.filename or "uploaded_book.txt").name
+    suffix = Path(safe_name).suffix.lower()
+    if suffix not in {".pdf", ".epub", ".txt", ".md", ".srt"}:
+        raise HTTPException(
+            status_code=400,
+            detail="仅支持 PDF / EPUB / TXT / MD / SRT 格式文件",
+        )
+    content = await file.read()
+    if len(content) > 200 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="文件大小超过 200MB 限制")
     dest = (raw_dir / safe_name).resolve()
     if not dest.is_relative_to(raw_dir):
         raise HTTPException(status_code=400, detail="非法文件名")
-    dest.write_bytes(await file.read())
+    if dest.exists():
+        stem = Path(safe_name).stem
+        safe_name = f"{stem}_{int(time.time())}{suffix}"
+        dest = (raw_dir / safe_name).resolve()
+    dest.write_bytes(content)
 
     return {
         "ok": True,

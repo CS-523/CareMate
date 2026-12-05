@@ -471,6 +471,28 @@ curl http://localhost:8002/v1/embeddings \
 
 灌库时原始文本会随向量一起存入 Chroma（documents 字段），检索可直接拿到正文，无需回读 chunks.jsonl；损坏图片计数跳过，不中断流程。
 
+#### 更换文本 Embedding 模型指南（无需重做前面数据处理）
+
+`Qwen3-Embedding-0.6B` 可以随时替换为其他文本 Embedding 模型，**前面耗时的数据预处理（书籍 OCR/分块、网页爬虫、视频字幕/ASR 转写）均无需重做**，只需要重新执行向量化建库并同步检索配置即可：
+
+1. **无需重做的部分（直接复用）**：
+   - 书籍解析与分块：`data/processed/*/chunks.jsonl` 及图片（`script/process_books.py` 产物）
+   - 爬虫数据：`data/crawled/`
+   - 视频分段数据：`data/processed_videos/`（`script/process_videos.py` 产物）
+2. **部署新模型并重建向量库（必须加 `--rebuild`）**：
+   由于 `data/vector_store/embedding_fingerprint.json` 锁定了模型名与向量维度，混用不同模型的向量会导致检索报错或结果错乱。请先在 `8002` 端口启动新 Embedding 服务，再执行删库重建（带上 `--include-crawled` 和 `--include-videos` 即可一次性把书籍、爬虫、视频和 Chinese-CLIP 图片库全部重灌）：
+   ```bash
+   /remote-home/LLM/miniconda3/envs/swift/bin/python script/build_vector_store.py \
+       --rebuild \
+       --include-crawled \
+       --include-videos \
+       --embedding-url http://localhost:8002/v1 \
+       --model <你的新Embedding模型名>
+   ```
+3. **同步更新检索侧配置**：
+   - 修改环境变量 `EMBEDDING_MODEL`（以及必要的 `EMBEDDING_BASE_URL`），或在 `script/fastapi_server.py`（`RUNTIME_SETTINGS`）/ 网页设置面板中同步新模型名。
+   - **查询指令检查**：`src/embedding_client.py` 中的 `DEFAULT_QUERY_INSTRUCTION` 是针对 Qwen3-Embedding 的检索前缀；若换用非 Qwen3 系列模型（如 BGE、BCE 等），需按新模型规范修改或置空该指令。
+
 **第 3 步：检索使用**
 
 ```python

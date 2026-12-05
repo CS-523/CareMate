@@ -226,9 +226,17 @@ class LocalImageEmbedder:
         if self._device is None:
             if not _cuda_available():
                 self._device = "cpu"
+            elif os.environ.get("CUDA_VISIBLE_DEVICES", "").strip():
+                # CUDA_VISIBLE_DEVICES 已将可见 GPU 重映射为 0 起步，不能直接用 nvidia-smi 物理卡号
+                self._device = "cuda:0"
             else:
+                import torch
+
                 gpu = _pick_freest_gpu()
-                self._device = f"cuda:{gpu}" if gpu is not None else "cuda"
+                if gpu is not None and gpu < torch.cuda.device_count():
+                    self._device = f"cuda:{gpu}"
+                else:
+                    self._device = "cuda:0"
         return self._device
 
     def _ensure_loaded(self) -> None:

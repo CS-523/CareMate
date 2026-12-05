@@ -23,7 +23,7 @@ from .rag_answer import build_web_react_agent, direct_answer
 from .rag_evidence import (
     gather_text_evidence,
 )
-from .registry import DomainBundle, RISK_SENSITIVE
+from .registry import DomainBundle, RISK_SENSITIVE, get_domain
 from .schema import (
     AgentRequest,
     AgentResult,
@@ -99,6 +99,13 @@ def _collect_safety_warnings(
     for rule in bundle.safety_rules.values():
         if rule not in warnings:
             warnings.append(rule)
+    if not warnings:
+        for did in decision.domains:
+            spec = get_domain(did)
+            if spec:
+                for rule in spec.safety_rules.values():
+                    if rule not in warnings:
+                        warnings.append(rule)
     return warnings
 
 

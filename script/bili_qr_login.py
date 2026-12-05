@@ -55,7 +55,7 @@ def _make_qr_data_url(content: str) -> str:
 
 def generate_qr_login(timeout: float = 12.0) -> Dict[str, Any]:
     """向 B站申请扫码登录二维码。"""
-    with httpx.Client(headers=_HEADERS, timeout=timeout, follow_redirects=True) as client:
+    with httpx.Client(headers=_HEADERS, timeout=timeout, follow_redirects=True, trust_env=False) as client:
         resp = client.get(_PASSPORT_GENERATE_URL)
         resp.raise_for_status()
         payload = resp.json()
@@ -106,7 +106,7 @@ def _fetch_uname(cookie_header: str, timeout: float = 10.0) -> str:
         return ""
     headers = {**_HEADERS, "Cookie": cookie_header}
     try:
-        with httpx.Client(headers=headers, timeout=timeout, follow_redirects=True) as client:
+        with httpx.Client(headers=headers, timeout=timeout, follow_redirects=True, trust_env=False) as client:
             resp = client.get(_NAV_URL)
             data = (resp.json().get("data") or {}) if resp.status_code == 200 else {}
             if data.get("isLogin"):
@@ -122,7 +122,7 @@ def poll_qr_login(qrcode_key: str, timeout: float = 12.0) -> Dict[str, Any]:
     if not key:
         raise ValueError("qrcode_key 不能为空")
 
-    with httpx.Client(headers=_HEADERS, timeout=timeout, follow_redirects=True) as client:
+    with httpx.Client(headers=_HEADERS, timeout=timeout, follow_redirects=True, trust_env=False) as client:
         resp = client.get(_PASSPORT_POLL_URL, params={"qrcode_key": key})
         resp.raise_for_status()
         payload = resp.json()

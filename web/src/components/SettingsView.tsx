@@ -64,10 +64,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setSaving(false);
   };
 
-  const handleReset = () => {
+  const handleReset = async () => {
+    setSaving(true);
     setDraft(DEFAULT_SETTINGS);
     onUpdateSettings(DEFAULT_SETTINGS);
-    setFeedback('已恢复 CareMate 仓库默认参数（0.75 / 0.55 阈值与 512 token 分块）。');
+    const res = await syncSettingsToFastapi(DEFAULT_SETTINGS, health.sameOriginFastapi);
+    await onTestHealth(DEFAULT_SETTINGS);
+    setFeedback(
+      res.synced
+        ? '已恢复 CareMate 默认参数并同步至 FastAPI 后端。'
+        : '已恢复 CareMate 仓库默认参数（0.75 / 0.55 阈值与 512 token 分块）。',
+    );
+    setSaving(false);
   };
 
   const handleTestConnection = async () => {

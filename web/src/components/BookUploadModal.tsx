@@ -162,6 +162,7 @@ export const BookUploadModal: React.FC<BookUploadModalProps> = ({
           });
         }
 
+        const isFastapi = Boolean(settings.useFastapiBackend || sameOriginFastapi);
         const job: IngestJob = {
           id: `job_${Date.now()}`,
           name: selectedFile.name,
@@ -173,7 +174,9 @@ export const BookUploadModal: React.FC<BookUploadModalProps> = ({
           chunksCreated: records.length,
           message:
             backendNote ||
-            `已完成解析并生成 ${records.length} 条知识分块，立即参与 RAG 检索。`,
+            (isFastapi
+              ? `已生成 ${records.length} 条本地预览索引（未自动写入服务器 Chroma）。`
+              : `已完成本地解析并生成 ${records.length} 条预览知识分块。`),
           createdAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
         };
         onIngested(records, job);
@@ -204,6 +207,7 @@ export const BookUploadModal: React.FC<BookUploadModalProps> = ({
           createdAt: today,
           isCustom: true,
         }));
+        const isFastapi = Boolean(settings.useFastapiBackend || sameOriginFastapi);
         const job: IngestJob = {
           id: `job_${Date.now()}`,
           name: displayBookName,
@@ -213,7 +217,9 @@ export const BookUploadModal: React.FC<BookUploadModalProps> = ({
           useOcr: false,
           status: 'completed',
           chunksCreated: records.length,
-          message: `已按 ≤${chunkTokens} token 切分为 ${records.length} 条文本块并入库。`,
+          message: isFastapi
+            ? `已保存至本地工作台预览索引（${records.length} 条，仅前端展示，不写入服务器 Chroma）。`
+            : `已按 ≤${chunkTokens} token 切分为 ${records.length} 条文本块并加入预览索引。`,
           createdAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
         };
         onIngested(records, job);

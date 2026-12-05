@@ -39,9 +39,10 @@ DEFAULT_VIDEOS_DIR = REPO_ROOT / "data" / "processed_videos"
 _SITE_DEFAULT_DOMAIN = {
     "cta": "fish",
     "discuz_fish": "fish",
+    "tieba": "fish",
     "iyanghua": "flower",
     "mlcscs": "flower",
-    "znds": "flower",
+    "znds": "fish",
 }
 
 
@@ -141,7 +142,7 @@ def _image_id(rel_file: str) -> str:
 def collect_image_entries(
     books: List[Tuple[str, Path]], domain: Optional[str]
 ) -> List[Dict[str, Any]]:
-    """汇总所有图片条目（按相对路径去重），补全本地绝对路径与来源信息。"""
+    """汇总所有图片条目（按书名+相对路径去重），补全本地绝对路径与来源信息。"""
     merged: Dict[str, Dict[str, Any]] = {}
     missing = 0
     for book, book_dir in books:
@@ -154,10 +155,12 @@ def collect_image_entries(
                 if not abs_path.exists():
                     missing += 1
                     continue
-                if rel_file in merged:
+                dedup_key = f"{book}/{rel_file}"
+                if dedup_key in merged:
                     continue
-                merged[rel_file] = {
+                merged[dedup_key] = {
                     "file": rel_file,
+                    "dedup_key": dedup_key,
                     "abs_path": str(abs_path),
                     "source_book": book,
                     "domain": chunk.get("domain", ""),
@@ -204,7 +207,10 @@ def ingest_images(
     image_dim = embedder.dim
     vectors = embedder.encode_images(valid_paths)
 
-    ids = [_image_id(e["file"]) for e in valid_entries]
+    ids = [
+        _image_id(e["file"] if e["source_book"] in e["file"] else e["dedup_key"])
+        for e in valid_entries
+    ]
     metadatas = [vs.clean_image_metadata(e) for e in valid_entries]
     vs.upsert_batched(collection, ids, vectors, metadatas)
 
@@ -335,6 +341,11 @@ def ingest_crawled(
         return {"upserted": 0, "skipped_existing": skipped_existing, "total_in_collection": collection.count()}
 
     embedder.health_check()
+    vs.verify_fingerprint({
+        "embedding_url": embedder.base_url,
+        "text_model": embedder.model,
+        "text_dim": embedder.dim,
+    })
     for start in range(0, len(new_chunks), TEXT_ENCODE_BATCH):
         batch = new_chunks[start : start + TEXT_ENCODE_BATCH]
         texts = [c["text"] for c in batch]
@@ -403,6 +414,11 @@ def ingest_videos(
         return {"upserted": 0, "skipped_existing": skipped_existing, "total_in_collection": collection.count()}
 
     embedder.health_check()
+    vs.verify_fingerprint({
+        "embedding_url": embedder.base_url,
+        "text_model": embedder.model,
+        "text_dim": embedder.dim,
+    })
     for start in range(0, len(new_segs), TEXT_ENCODE_BATCH):
         batch = new_segs[start : start + TEXT_ENCODE_BATCH]
         texts = [s["text"] for s in batch]

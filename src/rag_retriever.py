@@ -21,13 +21,17 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 import json
+import logging
 import math
 from pathlib import Path
 import re
 import threading
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 import os
+import urllib.parse
 import urllib.request
+
+logger = logging.getLogger(__name__)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CHROMA_DIR = REPO_ROOT / "data" / "vector_store" / "chroma"
@@ -281,19 +285,19 @@ def rewrite_retrieval_query(query: str, use_llm: Optional[bool] = None) -> Tuple
         use_llm = os.getenv("ENABLE_QUERY_REWRITE", "0").strip() in ("1", "true", "True")
     if use_llm:
         try:
-            from src.chat_llm import ChatLLM
+            from src.react_agent import ChatLLM
 
             llm = ChatLLM(max_tokens=48, timeout=8.0)
             prompt = (
                 "请从下面养鱼/养花问题中提取 3-6 个适合书籍检索的核心关键词或常见别名，"
                 "用空格分隔，只输出关键词本身：\n" + core
             )
-            out = (llm.chat([{"role": "user", "content": prompt}]) or "").strip()
+            out = (llm([{"role": "user", "content": prompt}]) or "").strip()
             for tok in re.split(r"[\s,，、;；]+", out):
                 if 2 <= len(tok) <= 12 and tok not in core and tok not in extras:
                     extras.append(tok)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("LLM 查询改写失败，回退规则改写: %s", exc)
 
     bm25_query = core if not extras else f"{core} " + " ".join(extras)
     return core, bm25_query
@@ -411,7 +415,13 @@ class _TextReranker:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=15.0) as resp:
+            host = (urllib.parse.urlparse(url).hostname or "").lower()
+            if host in {"localhost", "127.0.0.1", "::1", "0.0.0.0"}:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                resp_ctx = opener.open(req, timeout=15.0)
+            else:
+                resp_ctx = urllib.request.urlopen(req, timeout=15.0)
+            with resp_ctx as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             results = data.get("results") or data.get("data") or []
             scores = [0.0] * len(docs)
@@ -485,13 +495,17 @@ class _TextReranker:
                 hit.rerank_score = round(ext, 4)
                 # 融合外部分数与向量/词面信号，避免量纲漂移
                 combined = 0.65 * ext + 0.25 * hit.dense_score + 0.10 * bm25_norm
-            else:
+            elif hit.dense_score > 0:
                 combined = (
                     0.72 * hit.dense_score
                     + 0.16 * bm25_norm
                     + 0.12 * term_cov
                     + exact_phrase
                 )
+                hit.rerank_score = round(min(1.0, combined), 4)
+            else:
+                # 仅由 BM25 召回（未进入向量 Top-K）：采用独立稀疏融合公式，避免 dense=0 压低强精确命中
+                combined = min(0.85, 0.55 * bm25_norm + 0.35 * term_cov + exact_phrase)
                 hit.rerank_score = round(min(1.0, combined), 4)
 
             hit.score = round(min(1.0, max(0.0, combined)), 4)
@@ -630,6 +644,13 @@ class RAGRetriever:
         if VIDEO_COLLECTION in names:
             self._video_coll = self._client.get_collection(VIDEO_COLLECTION)
 
+    def _refresh_optional_collection(self, attr_name: str, coll_name: str) -> None:
+        if self._client is not None and getattr(self, attr_name) is None:
+            try:
+                setattr(self, attr_name, self._client.get_collection(coll_name))
+            except Exception:  # noqa: BLE001 - collection 仍未创建时忽略
+                pass
+
     def _ensure_text_embedder(self) -> Any:
         if self._text_embedder is None:
             try:
@@ -704,6 +725,7 @@ class RAGRetriever:
     ) -> List[RetrievalHit]:
         """用中文文本经 Chinese-CLIP 检索图片库（找相似症状图/品种图鉴）。"""
         self._ensure_store()
+        self._refresh_optional_collection("_image_coll", IMAGE_COLLECTION)
         if self._image_coll is None:
             raise VectorStoreUnavailable(
                 f"collection {IMAGE_COLLECTION!r} 不存在，图片库可能还在构建中"
@@ -720,6 +742,7 @@ class RAGRetriever:
     ) -> List[RetrievalHit]:
         """用本地图片经 Chinese-CLIP 直接以图搜图（匹配 Chroma images 书籍图鉴）。"""
         self._ensure_store()
+        self._refresh_optional_collection("_image_coll", IMAGE_COLLECTION)
         if self._image_coll is None:
             raise VectorStoreUnavailable(
                 f"collection {IMAGE_COLLECTION!r} 不存在，图片库可能还在构建中"
@@ -827,6 +850,7 @@ class RAGRetriever:
     ) -> List[RetrievalHit]:
         """检索教学视频分段（video_segments collection）。"""
         self._ensure_store()
+        self._refresh_optional_collection("_video_coll", VIDEO_COLLECTION)
         if self._video_coll is None or self._video_coll.count() == 0:
             raise VectorStoreUnavailable(
                 f"collection {VIDEO_COLLECTION!r} 尚未建库或为空，请先运行 script/process_videos.py"
@@ -877,6 +901,8 @@ class RAGRetriever:
     def counts(self) -> Dict[str, int]:
         """返回各 collection 的条数（供界面/脚本确认库状态）。"""
         self._ensure_store()
+        self._refresh_optional_collection("_image_coll", IMAGE_COLLECTION)
+        self._refresh_optional_collection("_video_coll", VIDEO_COLLECTION)
         counts = {TEXT_COLLECTION: self._text_coll.count()}
         if self._image_coll is not None:
             counts[IMAGE_COLLECTION] = self._image_coll.count()

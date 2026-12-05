@@ -642,6 +642,7 @@ def web_deep_search(query: str, max_pages: int = 3) -> str:
             query,
             max_pages=max(1, min(int(max_pages), 5)),
             process_images=False,
+            image_describer=_web_image_describer,
         )
     except ImportError as exc:
         return (

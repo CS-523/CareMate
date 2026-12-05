@@ -9,6 +9,23 @@ import {
   VideoSubtitleSegment,
 } from '../types/caremate';
 
+const SS_WEB_SESSION_KEY = 'caremate_web_session_id_v1';
+
+export function getWebSessionId(): string {
+  try {
+    const existing = window.sessionStorage.getItem(SS_WEB_SESSION_KEY);
+    if (existing) return existing;
+    const id =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? `caremate-web-${crypto.randomUUID()}`
+        : `caremate-web-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    window.sessionStorage.setItem(SS_WEB_SESSION_KEY, id);
+    return id;
+  } catch {
+    return 'caremate-web-session';
+  }
+}
+
 export function isSafeHttpUrl(url?: string): boolean {
   if (!url) return false;
   try {
@@ -588,7 +605,7 @@ export async function streamCareMateChat(
   const payload = useFastapi
     ? {
       text: params.text,
-      session_id: 'caremate-web-session',
+      session_id: getWebSessionId(),
       domain: params.domain,
       allow_web: params.allowWeb,
       history_text: params.historyText,

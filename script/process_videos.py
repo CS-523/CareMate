@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -44,6 +45,7 @@ _BILI_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124.0 Safari/537.36",
     "Referer": "https://www.bilibili.com/",
 }
+_FUNASR_LOCK = threading.Lock()
 
 
 def format_mmss(sec: float) -> str:
@@ -243,7 +245,13 @@ def _resolve_local_model_dir(models_root: Path, folder_or_path: str) -> str:
         raise FileNotFoundError(f"未找到本地离线模型目录：{base}")
     snapshots_dir = base / "snapshots"
     if snapshots_dir.is_dir():
-        candidates = sorted(p for p in snapshots_dir.iterdir() if p.is_dir())
+        candidates = sorted(
+            (p for p in snapshots_dir.iterdir() if p.is_dir()),
+            reverse=True,
+        )
+        for cand in candidates:
+            if any(cand.iterdir()):
+                return str(cand)
         if candidates:
             return str(candidates[0])
     return str(base)
@@ -348,24 +356,25 @@ def transcribe_wav_with_funasr(
     vad_dir = _resolve_local_model_dir(models_root, vad_model_name)
     punc_dir = _resolve_local_model_dir(models_root, punc_model_name)
 
-    asr_model = AutoModel(
-        model=asr_dir,
-        vad_model=vad_dir,
-        punc_model=punc_dir,
-        device=target_device,
-        disable_update=True,
-    )
-    try:
-        res = asr_model.generate(
-            input=str(wav_path),
-            sentence_timestamp=True,
-            batch_size_s=300,
+    with _FUNASR_LOCK:
+        asr_model = AutoModel(
+            model=asr_dir,
+            vad_model=vad_dir,
+            punc_model=punc_dir,
+            device=target_device,
+            disable_update=True,
         )
-    finally:
-        if release_vram:
-            del asr_model
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+        try:
+            res = asr_model.generate(
+                input=str(wav_path),
+                sentence_timestamp=True,
+                batch_size_s=300,
+            )
+        finally:
+            if release_vram:
+                del asr_model
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
 
     subtitles: List[Dict[str, Any]] = []
     for item in res or []:
