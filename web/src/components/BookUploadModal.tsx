@@ -1,6 +1,7 @@
 import React, { useRef, useState } from 'react';
 import { BookPlus, FileText, Film, Loader2, Upload, X } from 'lucide-react';
 import {
+  createFastapiKbNote,
   fetchBilibiliVideoDetails,
   ingestBilibiliToFastapi,
   uploadBookToFastapi,
@@ -93,21 +94,31 @@ export const BookUploadModal: React.FC<BookUploadModalProps> = ({
         const displayBookName =
           bookTitle.trim() || selectedFile.name.replace(/\.[^.]+$/, '');
 
-        let backendNote = '';
-        if (settings.useFastapiBackend || sameOriginFastapi) {
-          try {
-            const resp = await uploadBookToFastapi(
-              settings,
-              selectedFile,
-              domain,
-              chunkTokens,
-              useOcr,
-              sameOriginFastapi,
-            );
-            backendNote = resp.message || '已推送至 FastAPI 后端拆书流水线。';
-          } catch (err) {
-            backendNote = `FastAPI 上传失败（${err instanceof Error ? err.message : '网络异常'}），已转入本地工作台索引。`;
-          }
+        const isFastapi = Boolean(settings.useFastapiBackend || sameOriginFastapi);
+        if (isFastapi) {
+          const resp = await uploadBookToFastapi(
+            settings,
+            selectedFile,
+            domain,
+            chunkTokens,
+            useOcr,
+            sameOriginFastapi,
+          );
+          const job: IngestJob = resp.job || {
+            id: `job_${Date.now()}`,
+            name: selectedFile.name,
+            kind,
+            domain,
+            chunkSize: chunkTokens,
+            useOcr,
+            status: resp.status || 'completed',
+            chunksCreated: resp.chunksCreated ?? (resp.items?.length || 0),
+            message: resp.message || '已提交至 FastAPI 后端处理。',
+            createdAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+          };
+          onIngested(resp.items || [], job);
+          resetAndClose();
+          return;
         }
 
         const records: KnowledgeRecord[] = [];
@@ -140,7 +151,7 @@ export const BookUploadModal: React.FC<BookUploadModalProps> = ({
             });
           });
         } else {
-          // PDF or EPUB binary metadata entry + backend pipeline note
+          // PDF or EPUB binary metadata entry (preview mode)
           const sizeKb = Math.max(1, Math.round(selectedFile.size / 1024));
           records.push({
             id: `custom_book_${Date.now()}`,
@@ -152,7 +163,6 @@ export const BookUploadModal: React.FC<BookUploadModalProps> = ({
             chapter: chapterLabel.trim() || '待向量化书目',
             chunkTokens,
             content:
-              backendNote ||
               `已登记电子书《${displayBookName}》（格式：${kind.toUpperCase()}，大小：${sizeKb} KB，分块上限：${chunkTokens} token，扫描版 OCR：${
                 useOcr ? '开启' : '关闭'
               }）。连接本地 FastAPI 后端后将自动调用 script/process_books.py 与 build_vector_store.py 完成逐页拆书与图文 bbox 关联灌库。`,
@@ -162,7 +172,6 @@ export const BookUploadModal: React.FC<BookUploadModalProps> = ({
           });
         }
 
-        const isFastapi = Boolean(settings.useFastapiBackend || sameOriginFastapi);
         const job: IngestJob = {
           id: `job_${Date.now()}`,
           name: selectedFile.name,
@@ -172,11 +181,7 @@ export const BookUploadModal: React.FC<BookUploadModalProps> = ({
           useOcr,
           status: 'completed',
           chunksCreated: records.length,
-          message:
-            backendNote ||
-            (isFastapi
-              ? `已生成 ${records.length} 条本地预览索引（未自动写入服务器 Chroma）。`
-              : `已完成本地解析并生成 ${records.length} 条预览知识分块。`),
+          message: `已完成本地解析并生成 ${records.length} 条预览知识分块。`,
           createdAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
         };
         onIngested(records, job);
@@ -191,13 +196,45 @@ export const BookUploadModal: React.FC<BookUploadModalProps> = ({
           return;
         }
         const displayBookName = bookTitle.trim() || '自定义养护书籍摘录';
+        const isFastapi = Boolean(settings.useFastapiBackend || sameOriginFastapi);
+        if (isFastapi) {
+          const resp = await createFastapiKbNote(
+            settings,
+            {
+              title: displayBookName,
+              content: pasteContent,
+              domain,
+              collection: 'text_chunks',
+              chapter: chapterLabel.trim() || '手动摘录',
+              source_label: '手动录入书籍/笔记',
+              chunk_tokens: chunkTokens,
+            },
+            sameOriginFastapi,
+          );
+          const job: IngestJob = {
+            id: `job_${Date.now()}`,
+            name: displayBookName,
+            kind: 'md',
+            domain,
+            chunkSize: chunkTokens,
+            useOcr: false,
+            status: 'completed',
+            chunksCreated: resp.chunksCreated,
+            message: resp.message || `已真实编码写入 Chroma（${resp.chunksCreated} 条）。`,
+            createdAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+          };
+          onIngested(resp.items || [], job);
+          resetAndClose();
+          return;
+        }
+
         const chunks = splitIntoChunks(pasteContent, Math.max(200, chunkTokens * 2));
         const records: KnowledgeRecord[] = chunks.map((chunk, idx) => ({
           id: `paste_${Date.now()}_${idx}`,
           collection: 'text_chunks',
           domain,
           title: `${displayBookName}${chunks.length > 1 ? `（第 ${idx + 1} 段）` : ''}`,
-          sourceLabel: '手动录入书籍/笔记 · Chroma text_chunks',
+          sourceLabel: '手动录入书籍/笔记 · 预览',
           citation: `《${displayBookName}》· ${chapterLabel.trim() || `摘录 ${idx + 1}`}`,
           chapter: chapterLabel.trim() || '手动摘录',
           page: idx + 1,
@@ -207,7 +244,6 @@ export const BookUploadModal: React.FC<BookUploadModalProps> = ({
           createdAt: today,
           isCustom: true,
         }));
-        const isFastapi = Boolean(settings.useFastapiBackend || sameOriginFastapi);
         const job: IngestJob = {
           id: `job_${Date.now()}`,
           name: displayBookName,
@@ -217,9 +253,7 @@ export const BookUploadModal: React.FC<BookUploadModalProps> = ({
           useOcr: false,
           status: 'completed',
           chunksCreated: records.length,
-          message: isFastapi
-            ? `已保存至本地工作台预览索引（${records.length} 条，仅前端展示，不写入服务器 Chroma）。`
-            : `已按 ≤${chunkTokens} token 切分为 ${records.length} 条文本块并加入预览索引。`,
+          message: `已按 ≤${chunkTokens} token 切分为 ${records.length} 条文本块并加入预览索引。`,
           createdAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
         };
         onIngested(records, job);

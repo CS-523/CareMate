@@ -22,10 +22,12 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import logging
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -369,6 +371,21 @@ class BilibiliIngestRequest(BaseModel):
     window_sec: int = 60
 
 
+class KbNoteCreateRequest(BaseModel):
+    title: str
+    content: str
+    domain: str = "fish"
+    collection: str = "crawled_notes"
+    chapter: str = ""
+    citation: str = ""
+    source_label: str = "手动录入 / 诊断归档"
+    chunk_tokens: int = 512
+
+
+class KbItemToggleRequest(BaseModel):
+    enabled: bool
+
+
 @app.get("/api/files/book-image")
 def serve_book_image(path: str = Query(...)):
     """安全返回 data/ 目录下的书籍图鉴图片（防路径穿越）。"""
@@ -396,7 +413,7 @@ def health() -> Dict[str, Any]:
                 stats[key] = 0
         try:
             text_col = client.get_collection(vs.TEXT_COLLECTION)
-            crawled = text_col.get(where={"source_type": "web"}, include=[])
+            crawled = text_col.get(where={"source_type": {"$in": ["web", "note"]}}, include=[])
             stats["crawledNotes"] = len(crawled.get("ids") or [])
         except Exception:
             stats["crawledNotes"] = 0
@@ -551,31 +568,44 @@ def test_model_endpoints(payload: Dict[str, Any]) -> Dict[str, Any]:
 def _format_kb_record(col_key: str, rid: str, doc: Any, meta: Any) -> Dict[str, Any]:
     m = meta or {}
     dom = m.get("domain") if m.get("domain") in ("fish", "flower") else "fish"
+    enabled = m.get("enabled", True) is not False
+    is_custom = bool(
+        m.get("is_custom")
+        or m.get("source_type") in ("note", "txt", "md")
+        or str(rid).startswith(("note_", "vid_"))
+    )
     if col_key == "text_chunks":
-        is_web = m.get("source_type") == "web"
-        book = m.get("book") or m.get("source") or ("网页笔记" if is_web else "本地书籍")
+        source_type = m.get("source_type") or ""
+        is_web_or_note = source_type in ("web", "note")
+        is_note = source_type == "note"
+        book = m.get("book") or m.get("source") or ("自定义笔记" if is_note else ("网页笔记" if is_web_or_note else "本地书籍"))
         chap = m.get("chapter_path") or ""
         pages = m.get("pages") or ""
         return {
             "id": str(rid),
-            "collection": "crawled_notes" if is_web else "text_chunks",
+            "collection": "crawled_notes" if is_web_or_note else "text_chunks",
             "domain": dom,
             "title": (
                 f"{book}{(' · ' + chap) if chap else ''}"
-                if is_web
+                if is_web_or_note
                 else f"《{book}》{(' · ' + chap) if chap else ''}"
             ),
-            "sourceLabel": f"Chroma {'网页笔记' if is_web else 'text_chunks'} · {m.get('parse_backend') or ('web' if is_web else 'book')}",
+            "sourceLabel": (
+                str(m.get("parse_backend") or "手动录入 / 诊断归档")
+                if is_note
+                else f"Chroma {'网页笔记' if is_web_or_note else 'text_chunks'} · {m.get('parse_backend') or ('web' if is_web_or_note else 'book')}"
+            ),
             "citation": (
-                f"{book} · {m.get('url') or ''}".strip(" ·")
-                if is_web
+                str(m.get("citation_override") or f"{book} · {m.get('url') or ''}".strip(" ·"))
+                if is_web_or_note
                 else f"《{book}》{('· ' + chap) if chap else ''}{(' · 第 ' + str(pages) + ' 页') if pages else ''}"
             ),
             "url": m.get("url") or "",
             "content": str(doc or ""),
             "chunkTokens": int(m.get("token_est") or 0) or None,
-            "enabled": True,
-            "createdAt": "Chroma 已入库",
+            "enabled": enabled,
+            "isCustom": is_custom,
+            "createdAt": str(m.get("created_at") or "Chroma 已入库"),
         }
     if col_key == "video_segments":
         title = m.get("title") or m.get("bvid") or "教学视频分段"
@@ -591,8 +621,9 @@ def _format_kb_record(col_key: str, rid: str, doc: Any, meta: Any) -> Dict[str, 
             "timestampRange": ts,
             "url": m.get("url") or "",
             "content": str(doc or ""),
-            "enabled": True,
-            "createdAt": "Chroma 已入库",
+            "enabled": enabled,
+            "isCustom": is_custom,
+            "createdAt": str(m.get("created_at") or "Chroma 已入库"),
         }
     caption = m.get("caption") or "书籍图鉴"
     book = m.get("source_book") or "专业图鉴"
@@ -606,7 +637,8 @@ def _format_kb_record(col_key: str, rid: str, doc: Any, meta: Any) -> Dict[str, 
         "citation": f"《{book}》· 第 {m.get('page') or '?'} 页",
         "imageUrl": _book_image_url(resolved_img),
         "content": str(m.get("context") or caption),
-        "enabled": True,
+        "enabled": enabled,
+        "isCustom": False,
         "createdAt": "Chroma 已入库",
     }
 
@@ -645,9 +677,9 @@ def list_kb_items(
                 clauses.append({"domain": dom_filter})
             if c_key == "text_chunks":
                 if collection == "crawled_notes":
-                    clauses.append({"source_type": "web"})
+                    clauses.append({"source_type": {"$in": ["web", "note"]}})
                 elif collection == "text_chunks":
-                    clauses.append({"source_type": {"$ne": "web"}})
+                    clauses.append({"source_type": {"$nin": ["web", "note"]}})
             if not clauses:
                 return None
             return clauses[0] if len(clauses) == 1 else {"$and": clauses}
@@ -670,7 +702,7 @@ def list_kb_items(
                         got.get("metadatas") or [],
                     ):
                         m = meta or {}
-                        if col_key == "text_chunks" and collection == "text_chunks" and m.get("source_type") == "web":
+                        if col_key == "text_chunks" and collection == "text_chunks" and m.get("source_type") in ("web", "note"):
                             continue
                         hay_parts = [str(doc or "")]
                         for mk in ("book", "source", "chapter_path", "pages", "title", "bvid", "uploader", "caption", "source_book", "context", "page"):
@@ -1138,6 +1170,326 @@ def ingest_bilibili_video(
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
+_KB_JOBS: Dict[str, Dict[str, Any]] = {}
+_KB_JOBS_LOCK = threading.Lock()
+_KB_JOBS_MAX = 50
+
+
+def _resolve_chroma_collection_name(collection: str) -> str:
+    from src import vector_store as vs
+
+    mapping = {
+        "text_chunks": vs.TEXT_COLLECTION,
+        "crawled_notes": vs.TEXT_COLLECTION,
+        "video_segments": vs.VIDEO_COLLECTION,
+        "images": vs.IMAGE_COLLECTION,
+    }
+    if collection not in mapping:
+        raise HTTPException(status_code=400, detail=f"不支持的知识库集合：{collection}")
+    return mapping[collection]
+
+
+def _split_text_for_kb(raw_text: str, max_chars: int = 800) -> List[str]:
+    cleaned = (raw_text or "").replace("\r\n", "\n").strip()
+    if not cleaned:
+        return []
+    paragraphs = [p.strip() for p in re.split(r"\n{2,}", cleaned) if p.strip()]
+    chunks: List[str] = []
+    buf = ""
+    for para in paragraphs:
+        if len(para) > max_chars:
+            if buf:
+                chunks.append(buf)
+                buf = ""
+            for i in range(0, len(para), max_chars):
+                seg = para[i : i + max_chars].strip()
+                if seg:
+                    chunks.append(seg)
+            continue
+        if buf and len(buf) + 2 + len(para) > max_chars:
+            chunks.append(buf)
+            buf = para
+        else:
+            buf = f"{buf}\n\n{para}" if buf else para
+    if buf:
+        chunks.append(buf)
+    return chunks
+
+
+def _ingest_plain_text_chunks(
+    *,
+    title: str,
+    content: str,
+    domain: str,
+    collection_key: str,
+    source_path: str,
+    source_type: str,
+    parse_backend: str,
+    chapter: str = "",
+    citation_override: str = "",
+    chunk_tokens: int = 512,
+) -> List[Dict[str, Any]]:
+    from src import vector_store as vs
+    from src.embedding_client import RemoteTextEmbedder
+    from src.rag_retriever import RAGRetriever
+
+    safe_domain = "flower" if domain == "flower" else "fish"
+    max_chars = max(240, min(2000, int(chunk_tokens) * 2))
+    parts = _split_text_for_kb(content, max_chars=max_chars)
+    if not parts:
+        raise HTTPException(status_code=400, detail="内容为空，无法入库")
+
+    embedder = RemoteTextEmbedder(
+        base_url=str(RUNTIME_SETTINGS.get("embeddingEndpoint") or "http://localhost:8002/v1"),
+        model=str(RUNTIME_SETTINGS.get("embeddingModel") or "Qwen3-Embedding-0.6B"),
+    )
+    embedder.health_check()
+    vs.verify_fingerprint({
+        "embedding_url": embedder.base_url,
+        "text_model": embedder.model,
+        "text_dim": embedder.dim,
+    })
+
+    vectors = embedder.encode(parts)
+    client = vs.get_client()
+    col = vs.get_collection(client, vs.TEXT_SPEC)
+
+    now_day = time.strftime("%Y-%m-%d")
+    now_ms = int(time.time() * 1000)
+    ids: List[str] = []
+    metadatas: List[Dict[str, Any]] = []
+    formatted: List[Dict[str, Any]] = []
+    prefix = "note_" if collection_key == "crawled_notes" else "doc_"
+    for idx, part in enumerate(parts):
+        rid = prefix + hashlib.sha1(f"{title}:{now_ms}:{idx}:{part[:40]}".encode("utf-8")).hexdigest()[:20]
+        meta = vs.clean_text_metadata({
+            "source": source_path,
+            "source_type": source_type,
+            "parse_backend": parse_backend,
+            "domain": safe_domain,
+            "book": title,
+            "chapter_path": [chapter] if chapter else [],
+            "pages": [idx + 1] if len(parts) > 1 else [],
+            "char_count": len(part),
+            "token_est": max(1, round(len(part) / 1.8)),
+        })
+        meta["enabled"] = True
+        meta["is_custom"] = True
+        meta["created_at"] = now_day
+        if citation_override:
+            meta["citation_override"] = citation_override
+        ids.append(rid)
+        metadatas.append(meta)
+        formatted.append(_format_kb_record("text_chunks", rid, part, meta))
+
+    vs.upsert_batched(col, ids, vectors, metadatas, documents=parts)
+    RAGRetriever.shared().invalidate_bm25()
+    return formatted
+
+
+def _record_kb_job(job: Dict[str, Any]) -> None:
+    with _KB_JOBS_LOCK:
+        _KB_JOBS[job["id"]] = dict(job)
+        if len(_KB_JOBS) > _KB_JOBS_MAX:
+            oldest = next(iter(_KB_JOBS))
+            _KB_JOBS.pop(oldest, None)
+
+
+def _update_kb_job(job_id: str, **updates: Any) -> None:
+    with _KB_JOBS_LOCK:
+        if job_id in _KB_JOBS:
+            _KB_JOBS[job_id].update(updates)
+
+
+def _run_book_ingest_job(
+    job_id: str,
+    book_path: Path,
+    safe_domain: str,
+    use_ocr: bool,
+) -> None:
+    """后台异步执行 PDF/EPUB 拆书与 Chroma 向量入库。"""
+    try:
+        stem = book_path.stem
+        cmd = [
+            sys.executable,
+            str(REPO_ROOT / "script" / "process_books.py"),
+            "--books",
+            stem,
+            "--force",
+        ]
+        env = dict(os.environ)
+        if not use_ocr:
+            env.pop("MINERU_API_TOKEN", None)
+        proc = subprocess.run(
+            cmd,
+            cwd=str(REPO_ROOT),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"process_books.py 退出码 {proc.returncode}: {(proc.stdout or '')[-300:]}")
+
+        book_out_dir = REPO_ROOT / "data" / "processed" / stem
+        chunks_path = book_out_dir / "chunks.jsonl"
+        if not chunks_path.is_file():
+            raise RuntimeError(
+                "书籍解析未产出有效分块（若为扫描版 PDF，请配置 MINERU_API_TOKEN 并开启 OCR 后重试）"
+            )
+
+        from script.build_vector_store import ingest_images, ingest_text
+        from src import vector_store as vs
+        from src.embedding_client import LocalImageEmbedder, RemoteTextEmbedder
+        from src.rag_retriever import RAGRetriever
+
+        embedder = RemoteTextEmbedder(
+            base_url=str(RUNTIME_SETTINGS.get("embeddingEndpoint") or "http://localhost:8002/v1"),
+            model=str(RUNTIME_SETTINGS.get("embeddingModel") or "Qwen3-Embedding-0.6B"),
+        )
+        embedder.health_check()
+        vs.verify_fingerprint({
+            "embedding_url": embedder.base_url,
+            "text_model": embedder.model,
+            "text_dim": embedder.dim,
+        })
+        client = vs.get_client()
+        books = [(stem, book_out_dir)]
+        text_res = ingest_text(books, safe_domain, embedder, client)
+        img_upserted = 0
+        try:
+            image_embedder = LocalImageEmbedder()
+            img_res = ingest_images(books, safe_domain, image_embedder, client)
+            img_upserted = int(img_res.get("upserted", 0))
+        except Exception as img_exc:
+            logger.warning("书籍图片入库跳过（%s）: %s", stem, img_exc)
+
+        RAGRetriever.shared().invalidate_bm25()
+        upserted = int(text_res.get("upserted", 0))
+        _update_kb_job(
+            job_id,
+            status="completed",
+            chunksCreated=upserted,
+            message=f"拆书与向量入库完成：新增文本 {upserted} 块、图片 {img_upserted} 张。",
+        )
+    except Exception as exc:
+        logger.warning("后台书籍入库失败 (%s): %s", book_path.name, exc)
+        _update_kb_job(
+            job_id,
+            status="failed",
+            message=f"后台拆书入库失败：{exc}",
+        )
+
+
+@app.post("/api/kb/notes")
+def create_kb_note(req: KbNoteCreateRequest) -> Dict[str, Any]:
+    """将对话归档、手动粘贴文本直接编码写入 Chroma text_chunks。"""
+    title = (req.title or "").strip() or "自定义养护笔记"
+    content = (req.content or "").strip()
+    if not content:
+        raise HTTPException(status_code=400, detail="笔记内容不能为空")
+    col_key = "text_chunks" if req.collection == "text_chunks" else "crawled_notes"
+    source_type = "txt" if col_key == "text_chunks" else "note"
+    try:
+        items = _ingest_plain_text_chunks(
+            title=title,
+            content=content,
+            domain=req.domain,
+            collection_key=col_key,
+            source_path=f"manual://{title}",
+            source_type=source_type,
+            parse_backend=req.source_label or "手动录入 / 诊断归档",
+            chapter=(req.chapter or "").strip(),
+            citation_override=(req.citation or "").strip(),
+            chunk_tokens=req.chunk_tokens,
+        )
+        return {
+            "ok": True,
+            "chunksCreated": len(items),
+            "items": items,
+            "message": f"已真实编码写入 Chroma（{len(items)} 条）。",
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"向量入库失败：{exc}") from exc
+
+
+@app.patch("/api/kb/items/{collection}/{item_id}")
+def toggle_kb_item(
+    collection: str,
+    item_id: str,
+    req: KbItemToggleRequest,
+) -> Dict[str, Any]:
+    """更新 Chroma 条目 metadata.enabled，使停用/启用真实作用于检索。"""
+    from src import vector_store as vs
+    from src.rag_retriever import RAGRetriever
+
+    col_name = _resolve_chroma_collection_name(collection)
+    client = vs.get_client()
+    try:
+        col = client.get_collection(col_name)
+    except Exception as exc:
+        raise HTTPException(status_code=404, detail=f"集合 {col_name} 不存在") from exc
+
+    got = col.get(ids=[item_id], include=["metadatas"])
+    ids = got.get("ids") or []
+    if not ids:
+        raise HTTPException(status_code=404, detail=f"未找到条目 {item_id}")
+
+    metas = got.get("metadatas") or [{}]
+    meta = dict(metas[0] or {})
+    meta["enabled"] = bool(req.enabled)
+    col.update(ids=[item_id], metadatas=[meta])
+    if col_name == vs.TEXT_COLLECTION:
+        RAGRetriever.shared().invalidate_bm25()
+    return {
+        "ok": True,
+        "id": item_id,
+        "collection": collection,
+        "enabled": bool(req.enabled),
+    }
+
+
+@app.delete("/api/kb/items/{collection}/{item_id}")
+def delete_kb_item(collection: str, item_id: str) -> Dict[str, Any]:
+    """从 Chroma 真实删除指定知识库条目。"""
+    from src import vector_store as vs
+    from src.rag_retriever import RAGRetriever
+
+    col_name = _resolve_chroma_collection_name(collection)
+    client = vs.get_client()
+    try:
+        col = client.get_collection(col_name)
+    except Exception as exc:
+        raise HTTPException(status_code=404, detail=f"集合 {col_name} 不存在") from exc
+
+    got = col.get(ids=[item_id], include=[])
+    if not (got.get("ids") or []):
+        raise HTTPException(status_code=404, detail=f"未找到条目 {item_id}")
+
+    col.delete(ids=[item_id])
+    if col_name == vs.TEXT_COLLECTION:
+        RAGRetriever.shared().invalidate_bm25()
+    return {"ok": True, "id": item_id, "collection": collection}
+
+
+@app.get("/api/kb/jobs")
+def list_kb_jobs() -> Dict[str, Any]:
+    with _KB_JOBS_LOCK:
+        jobs = list(reversed(list(_KB_JOBS.values())))
+    return {"items": jobs}
+
+
+@app.get("/api/kb/jobs/{job_id}")
+def get_kb_job(job_id: str) -> Dict[str, Any]:
+    with _KB_JOBS_LOCK:
+        job = _KB_JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return job
+
+
 @app.post("/api/kb/upload-book")
 async def upload_book(
     file: UploadFile = File(...),
@@ -1145,7 +1497,7 @@ async def upload_book(
     chunk_tokens: int = Form(512),
     use_ocr: bool = Form(False),
 ) -> Dict[str, Any]:
-    """接收前端上传的新书籍，安全保存至与 process_books.py 一致的 data/{fish,flower}/。"""
+    """接收前端上传的新书籍：TXT/MD/SRT 立即入库，PDF/EPUB 落盘并后台异步拆书灌入 Chroma。"""
     safe_domain = "flower" if domain == "flower" else "fish"
     raw_dir = (DATA_ROOT / safe_domain).resolve()
     raw_dir.mkdir(parents=True, exist_ok=True)
@@ -1168,17 +1520,150 @@ async def upload_book(
         dest = (raw_dir / safe_name).resolve()
     dest.write_bytes(content)
 
+    kind = suffix.lstrip(".")
+    job_id = f"job_{int(time.time() * 1000)}"
+    created_hms = time.strftime("%H:%M:%S")
+    try:
+        rel_saved = str(dest.relative_to(REPO_ROOT))
+    except ValueError:
+        rel_saved = str(dest)
+
+    if suffix in {".txt", ".md"}:
+        text = content.decode("utf-8", errors="ignore")
+        try:
+            items = _ingest_plain_text_chunks(
+                title=dest.stem,
+                content=text,
+                domain=safe_domain,
+                collection_key="text_chunks",
+                source_path=rel_saved,
+                source_type=kind,
+                parse_backend=f"upload-{kind}",
+                chunk_tokens=chunk_tokens,
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"文本向量入库失败：{exc}") from exc
+        job = {
+            "id": job_id,
+            "name": safe_name,
+            "kind": kind,
+            "domain": safe_domain,
+            "chunkSize": chunk_tokens,
+            "useOcr": use_ocr,
+            "status": "completed",
+            "chunksCreated": len(items),
+            "message": f"已完成切分并真实写入 Chroma（{len(items)} 条）。",
+            "createdAt": created_hms,
+        }
+        _record_kb_job(job)
+        return {
+            "ok": True,
+            "status": "completed",
+            "filename": safe_name,
+            "savedTo": str(dest),
+            "domain": safe_domain,
+            "chunksCreated": len(items),
+            "items": items,
+            "job": job,
+            "message": job["message"],
+        }
+
+    if suffix == ".srt":
+        try:
+            from script.build_vector_store import ingest_videos
+            from script.process_videos import (
+                DEFAULT_VIDEOS_DIR,
+                parse_srt,
+                save_segments,
+                segment_subtitles,
+            )
+            from src import vector_store as vs
+            from src.embedding_client import RemoteTextEmbedder
+
+            subs = parse_srt(dest)
+            segments = segment_subtitles(
+                subs,
+                bvid=dest.stem,
+                title=dest.stem,
+                domain=safe_domain,
+                base_url="",
+                window_sec=int(RUNTIME_SETTINGS.get("enableVideoWindowSec", 60) or 60),
+            )
+            if not segments:
+                raise HTTPException(status_code=400, detail="SRT 字幕未能切分出有效分段")
+            save_segments(segments, DEFAULT_VIDEOS_DIR / dest.stem)
+            embedder = RemoteTextEmbedder(
+                base_url=str(RUNTIME_SETTINGS.get("embeddingEndpoint") or "http://localhost:8002/v1"),
+                model=str(RUNTIME_SETTINGS.get("embeddingModel") or "Qwen3-Embedding-0.6B"),
+            )
+            client = vs.get_client()
+            res = ingest_videos(DEFAULT_VIDEOS_DIR, safe_domain, embedder, client)
+            items = [
+                _format_kb_record("video_segments", seg["segment_id"], seg["text"], vs.clean_video_metadata(seg))
+                for seg in segments
+            ]
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"SRT 字幕入库失败：{exc}") from exc
+        job = {
+            "id": job_id,
+            "name": safe_name,
+            "kind": "srt",
+            "domain": safe_domain,
+            "chunkSize": chunk_tokens,
+            "useOcr": False,
+            "status": "completed",
+            "chunksCreated": int(res.get("upserted", len(items))),
+            "message": f"SRT 字幕已切分为 {len(segments)} 段并写入 Chroma video_segments。",
+            "createdAt": created_hms,
+        }
+        _record_kb_job(job)
+        return {
+            "ok": True,
+            "status": "completed",
+            "filename": safe_name,
+            "savedTo": str(dest),
+            "domain": safe_domain,
+            "chunksCreated": len(items),
+            "items": items,
+            "job": job,
+            "message": job["message"],
+        }
+
+    # PDF / EPUB：落盘后立即启动后台异步拆书 + 灌库线程
+    job = {
+        "id": job_id,
+        "name": safe_name,
+        "kind": kind,
+        "domain": safe_domain,
+        "chunkSize": chunk_tokens,
+        "useOcr": use_ocr,
+        "status": "processing",
+        "chunksCreated": 0,
+        "message": f"已保存至 {rel_saved}，后台正在执行拆书解析与向量入库…",
+        "createdAt": created_hms,
+    }
+    _record_kb_job(job)
+    worker = threading.Thread(
+        target=_run_book_ingest_job,
+        args=(job_id, dest, safe_domain, use_ocr),
+        daemon=True,
+    )
+    worker.start()
+
     return {
         "ok": True,
+        "status": "processing",
         "filename": safe_name,
         "savedTo": str(dest),
         "domain": safe_domain,
         "chunkTokens": chunk_tokens,
         "useOcr": use_ocr,
-        "message": (
-            f"书籍 {safe_name} 已保存至 {dest.relative_to(REPO_ROOT)}，"
-            "可执行 python script/process_books.py 与 python script/build_vector_store.py 完成向量入库。"
-        ),
+        "job": job,
+        "message": job["message"],
     }
 
 

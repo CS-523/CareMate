@@ -5,6 +5,8 @@ import {
   CareMateSettings,
   DisplayImageItem,
   ExternalMediaCard,
+  IngestJob,
+  KnowledgeCollection,
   KnowledgeRecord,
   VideoSubtitleSegment,
 } from '../types/caremate';
@@ -537,6 +539,106 @@ export async function ingestBilibiliToFastapi(
   return await resp.json();
 }
 
+export async function createFastapiKbNote(
+  settings: CareMateSettings,
+  payload: {
+    title: string;
+    content: string;
+    domain: 'fish' | 'flower';
+    collection?: 'crawled_notes' | 'text_chunks';
+    chapter?: string;
+    citation?: string;
+    source_label?: string;
+    chunk_tokens?: number;
+  },
+  sameOriginFastapi?: boolean,
+): Promise<{
+  ok: boolean;
+  chunksCreated: number;
+  items: KnowledgeRecord[];
+  message?: string;
+}> {
+  const base = await resolveFastapiBaseWithProbe(settings, sameOriginFastapi);
+  if (base === null) {
+    throw new Error('当前为预览模式，未连接 FastAPI 后端');
+  }
+  const resp = await fetch(`${base}/api/kb/notes`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data.detail || `写入知识库失败 (HTTP ${resp.status})`);
+  }
+  return data;
+}
+
+export async function toggleFastapiKbItem(
+  settings: CareMateSettings,
+  collection: KnowledgeCollection,
+  itemId: string,
+  enabled: boolean,
+  sameOriginFastapi?: boolean,
+): Promise<{ ok: boolean; enabled: boolean }> {
+  const base = await resolveFastapiBaseWithProbe(settings, sameOriginFastapi);
+  if (base === null) {
+    throw new Error('当前为预览模式，未连接 FastAPI 后端');
+  }
+  const resp = await fetch(
+    `${base}/api/kb/items/${encodeURIComponent(collection)}/${encodeURIComponent(itemId)}`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled }),
+    },
+  );
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data.detail || `切换启用状态失败 (HTTP ${resp.status})`);
+  }
+  return data;
+}
+
+export async function deleteFastapiKbItem(
+  settings: CareMateSettings,
+  collection: KnowledgeCollection,
+  itemId: string,
+  sameOriginFastapi?: boolean,
+): Promise<{ ok: boolean }> {
+  const base = await resolveFastapiBaseWithProbe(settings, sameOriginFastapi);
+  if (base === null) {
+    throw new Error('当前为预览模式，未连接 FastAPI 后端');
+  }
+  const resp = await fetch(
+    `${base}/api/kb/items/${encodeURIComponent(collection)}/${encodeURIComponent(itemId)}`,
+    { method: 'DELETE' },
+  );
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data.detail || `删除条目失败 (HTTP ${resp.status})`);
+  }
+  return data;
+}
+
+export async function fetchFastapiKbJob(
+  settings: CareMateSettings,
+  jobId: string,
+  sameOriginFastapi?: boolean,
+): Promise<IngestJob | null> {
+  const base = resolveFastapiBase(settings, sameOriginFastapi);
+  if (base === null) return null;
+  try {
+    const resp = await fetch(`${base}/api/kb/jobs/${encodeURIComponent(jobId)}`, {
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!resp.ok) return null;
+    return (await resp.json()) as IngestJob;
+  } catch {
+    return null;
+  }
+}
+
 export async function uploadBookToFastapi(
   settings: CareMateSettings,
   file: File,
@@ -544,8 +646,15 @@ export async function uploadBookToFastapi(
   chunkTokens: number,
   useOcr: boolean,
   sameOriginFastapi?: boolean,
-): Promise<{ ok: boolean; message?: string }> {
-  const base = resolveFastapiBase(settings, sameOriginFastapi);
+): Promise<{
+  ok: boolean;
+  status?: 'processing' | 'completed' | 'failed';
+  chunksCreated?: number;
+  items?: KnowledgeRecord[];
+  job?: IngestJob;
+  message?: string;
+}> {
+  const base = await resolveFastapiBaseWithProbe(settings, sameOriginFastapi);
   if (base === null) {
     return { ok: false, message: 'preview_mode' };
   }
@@ -559,10 +668,11 @@ export async function uploadBookToFastapi(
     method: 'POST',
     body: form,
   });
+  const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    throw new Error(`FastAPI 上传书籍失败 (HTTP ${resp.status})`);
+    throw new Error(data.detail || `FastAPI 上传书籍失败 (HTTP ${resp.status})`);
   }
-  return await resp.json();
+  return data;
 }
 
 export interface StreamCallbacks {

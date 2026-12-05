@@ -31,7 +31,7 @@ interface AgentWorkspaceProps {
   sameOriginFastapi?: boolean;
   kbItems: KnowledgeRecord[];
   biliCreds: BilibiliSessionCredentials;
-  onSaveAnswerToKb: (turn: ChatTurn, questionText: string) => void;
+  onSaveAnswerToKb: (turn: ChatTurn, questionText: string) => Promise<boolean> | boolean;
   onOpenBookUpload: () => void;
   onInspectCitation?: (citation: string) => void;
 }
@@ -312,12 +312,19 @@ export const AgentWorkspace: React.FC<AgentWorkspaceProps> = ({
     }
   };
 
-  const handleSaveTurn = (assistantTurn: ChatTurn, idx: number) => {
+  const handleSaveTurn = async (assistantTurn: ChatTurn, idx: number) => {
     const prevUser = turns[idx - 1];
-    onSaveAnswerToKb(assistantTurn, prevUser?.content || 'CareMate 诊断记录');
-    setTurns((prev) =>
-      prev.map((t) => (t.id === assistantTurn.id ? { ...t, savedToKb: true } : t)),
-    );
+    try {
+      const ok = await onSaveAnswerToKb(assistantTurn, prevUser?.content || 'CareMate 诊断记录');
+      if (ok !== false) {
+        setTurns((prev) =>
+          prev.map((t) => (t.id === assistantTurn.id ? { ...t, savedToKb: true } : t)),
+        );
+        setLiveStatus('已将诊断回答编码写入 Chroma 知识库。');
+      }
+    } catch (err) {
+      setLiveStatus(`归档至知识库失败：${err instanceof Error ? err.message : '未知错误'}`);
+    }
   };
 
   return (

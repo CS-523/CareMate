@@ -366,7 +366,10 @@ class _BM25Index:
             if idf is None:
                 continue
             for idx in self.inverted.get(term, ()):
-                if domain and self.metadatas[idx].get("domain") != domain:
+                meta = self.metadatas[idx]
+                if meta.get("enabled", True) is False:
+                    continue
+                if domain and meta.get("domain") != domain:
                     continue
                 tf = self.doc_tf[idx][term]
                 dl = self.doc_len[idx]
@@ -673,6 +676,27 @@ class RAGRetriever:
             self._image_embedder = LocalImageEmbedder()
         return self._image_embedder
 
+    def invalidate_bm25(self) -> None:
+        """清空进程内 BM25 索引缓存，使新增/修改/删除的文档立即生效。"""
+        with self._bm25_lock:
+            self._bm25 = None
+            self._bm25_count = -1
+
+    @staticmethod
+    def _oversample_k(coll: Any, k: int) -> int:
+        try:
+            raw_total = coll.count()
+            total = raw_total if isinstance(raw_total, int) else 0
+        except Exception:  # noqa: BLE001
+            total = 0
+        if total <= 0:
+            return max(k, 1)
+        return max(1, min(total, max(k * 2, k + 5)))
+
+    @staticmethod
+    def _filter_enabled(hits: List[RetrievalHit], k: int) -> List[RetrievalHit]:
+        return [h for h in hits if h.metadata.get("enabled", True) is not False][:k]
+
     # ------------------------------------------------------------------ #
     # 检索
     # ------------------------------------------------------------------ #
@@ -691,13 +715,14 @@ class RAGRetriever:
         )[0]
 
         where = self._domain_where(domain)
+        fetch_k = self._oversample_k(self._text_coll, k)
         res = self._text_coll.query(
             query_embeddings=[vector],
-            n_results=k,
+            n_results=fetch_k,
             where=where,
             include=["documents", "metadatas", "distances"],
         )
-        return self._to_hits(res)
+        return self._filter_enabled(self._to_hits(res), k)
 
     def _query_image_collection(
         self,
@@ -706,13 +731,14 @@ class RAGRetriever:
         domain: Optional[str] = "__default__",
     ) -> List[RetrievalHit]:
         where = self._domain_where(domain)
+        fetch_k = self._oversample_k(self._image_coll, k)
         res = self._image_coll.query(
             query_embeddings=[vector],
-            n_results=k,
+            n_results=fetch_k,
             where=where,
             include=["metadatas", "distances"],
         )
-        hits = self._to_hits(res, text_key="caption")
+        hits = self._filter_enabled(self._to_hits(res, text_key="caption"), k)
         for hit in hits:
             hit.image_path = _resolve_image_path(hit.metadata)
         return hits
@@ -863,13 +889,14 @@ class RAGRetriever:
             embedder.encode([core_query or query], instruction=DEFAULT_QUERY_INSTRUCTION)
         )[0]
         where = self._domain_where(domain)
+        fetch_k = self._oversample_k(self._video_coll, k)
         res = self._video_coll.query(
             query_embeddings=[vector],
-            n_results=k,
+            n_results=fetch_k,
             where=where,
             include=["documents", "metadatas", "distances"],
         )
-        return self._to_hits(res)
+        return self._filter_enabled(self._to_hits(res), k)
 
     # ------------------------------------------------------------------ #
     # 工具方法

@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertCircle,
   BookOpen,
   BookPlus,
   CheckCircle2,
@@ -36,8 +37,9 @@ interface KnowledgeBaseViewProps {
   sameOriginFastapi?: boolean;
   isFastapiConnected?: boolean;
   jumpTarget?: { query: string; collection?: 'all' | KnowledgeCollection; nonce: number } | null;
-  onToggleEnabled: (id: string) => void;
-  onDeleteItem: (id: string) => void;
+  refreshNonce?: number;
+  onToggleEnabled: (item: KnowledgeRecord) => Promise<void> | void;
+  onDeleteItem: (item: KnowledgeRecord) => Promise<void> | void;
   onOpenBookUpload: () => void;
 }
 
@@ -75,6 +77,7 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
   sameOriginFastapi,
   isFastapiConnected,
   jumpTarget,
+  refreshNonce,
   onToggleEnabled,
   onDeleteItem,
   onOpenBookUpload,
@@ -138,6 +141,7 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
     domainFilter,
     searchText,
     page,
+    refreshNonce,
   ]);
 
   const counts = useMemo(() => {
@@ -229,7 +233,13 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
                 className="py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
               >
                 <div className="flex items-center gap-2 min-w-0">
-                  <CheckCircle2 className="w-3.5 h-3.5 text-[#15803D] shrink-0" />
+                  {job.status === 'processing' ? (
+                    <Loader2 className="w-3.5 h-3.5 text-[#0F6B73] animate-spin shrink-0" />
+                  ) : job.status === 'failed' ? (
+                    <AlertCircle className="w-3.5 h-3.5 text-[#B91C1C] shrink-0" />
+                  ) : (
+                    <CheckCircle2 className="w-3.5 h-3.5 text-[#15803D] shrink-0" />
+                  )}
                   <span className="font-medium text-[#1B2420] truncate max-w-[260px]">
                     {job.name}
                   </span>
@@ -401,16 +411,50 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
                     <input
                       type="checkbox"
                       checked={item.enabled}
-                      onChange={() => onToggleEnabled(item.id)}
+                      onChange={async () => {
+                        try {
+                          await onToggleEnabled(item);
+                          setRemotePage((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  items: prev.items.map((x) =>
+                                    x.id === item.id ? { ...x, enabled: !x.enabled } : x,
+                                  ),
+                                }
+                              : prev,
+                          );
+                        } catch (err) {
+                          window.alert(err instanceof Error ? err.message : '切换状态失败');
+                        }
+                      }}
                       className="h-4 w-4 accent-[#1E4D3B] cursor-pointer"
                     />
                     <span>{item.enabled ? '启用' : '停用'}</span>
                   </label>
-                  {item.isCustom && (
+                  {(item.isCustom || isFastapiConnected) && (
                     <button
                       type="button"
-                      onClick={() => onDeleteItem(item.id)}
-                      aria-label="删除自定义条目"
+                      onClick={async () => {
+                        if (isFastapiConnected && !window.confirm(`确定从 Chroma 永久删除「${item.title}」吗？`)) {
+                          return;
+                        }
+                        try {
+                          await onDeleteItem(item);
+                          setRemotePage((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  total: Math.max(0, prev.total - 1),
+                                  items: prev.items.filter((x) => x.id !== item.id),
+                                }
+                              : prev,
+                          );
+                        } catch (err) {
+                          window.alert(err instanceof Error ? err.message : '删除失败');
+                        }
+                      }}
+                      aria-label="删除知识条目"
                       className="p-1 text-[#5A6760] hover:text-[#B91C1C] rounded"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
@@ -531,11 +575,15 @@ export const KnowledgeBaseView: React.FC<KnowledgeBaseViewProps> = ({
                 <input
                   type="checkbox"
                   checked={selectedItem.enabled}
-                  onChange={() => {
-                    onToggleEnabled(selectedItem.id);
-                    setSelectedItem((prev) =>
-                      prev ? { ...prev, enabled: !prev.enabled } : null,
-                    );
+                  onChange={async () => {
+                    try {
+                      await onToggleEnabled(selectedItem);
+                      setSelectedItem((prev) =>
+                        prev ? { ...prev, enabled: !prev.enabled } : null,
+                      );
+                    } catch (err) {
+                      window.alert(err instanceof Error ? err.message : '切换状态失败');
+                    }
                   }}
                   className="h-4 w-4 accent-[#1E4D3B]"
                 />

@@ -18,9 +18,13 @@ import { SettingsView } from './components/SettingsView';
 import { DEFAULT_SETTINGS, SEED_KNOWLEDGE_ITEMS } from './data/seedData';
 import {
   checkBackendHealth,
+  createFastapiKbNote,
+  deleteFastapiKbItem,
   fetchFastapiKbItems,
+  fetchFastapiKbJob,
   hasBiliCredentials,
   syncSettingsToFastapi,
+  toggleFastapiKbItem,
 } from './services/caremateApi';
 import {
   BackendHealthStatus,
@@ -77,6 +81,7 @@ export default function App() {
   const [ingestJobs, setIngestJobs] = useState<IngestJob[]>(() =>
     loadFromStorage<IngestJob[]>(LS_JOBS_KEY, []),
   );
+  const [kbRefreshNonce, setKbRefreshNonce] = useState(0);
   const [settings, setSettings] = useState<CareMateSettings>(() =>
     loadFromStorage<CareMateSettings>(LS_SETTINGS_KEY, DEFAULT_SETTINGS),
   );
@@ -155,22 +160,79 @@ export default function App() {
     refreshHealth();
   }, [refreshHealth]);
 
-  const handleSaveAnswerToKb = (turn: ChatTurn, questionText: string) => {
+  useEffect(() => {
+    const isFastapi = health.mode === 'fastapi' && health.connected;
+    const pendingJobs = ingestJobs.filter((j) => j.status === 'processing');
+    if (!isFastapi || pendingJobs.length === 0) return;
+
+    const timer = window.setInterval(async () => {
+      const updates = await Promise.all(
+        pendingJobs.map(async (job) => ({
+          id: job.id,
+          remote: await fetchFastapiKbJob(settings, job.id, health.sameOriginFastapi),
+        })),
+      );
+      let anyCompleted = false;
+      setIngestJobs((prev) =>
+        prev.map((j) => {
+          const hit = updates.find((u) => u.id === j.id)?.remote;
+          if (!hit) return j;
+          if (hit.status === 'completed' && j.status !== 'completed') {
+            anyCompleted = true;
+          }
+          return { ...j, ...hit };
+        }),
+      );
+      if (anyCompleted) {
+        await refreshHealth();
+        setKbRefreshNonce((n) => n + 1);
+      }
+    }, 3000);
+
+    return () => window.clearInterval(timer);
+  }, [ingestJobs, health.mode, health.connected, health.sameOriginFastapi, settings, refreshHealth]);
+
+  const handleSaveAnswerToKb = async (
+    turn: ChatTurn,
+    questionText: string,
+  ): Promise<boolean> => {
     const today = new Date().toISOString().slice(0, 10);
     const domain = turn.domain === 'flower' ? 'flower' : 'fish';
+    const title = `诊断归档：${questionText.slice(0, 32)}`;
+    const citation = `CareMate 诊断记录 · ${today}`;
+
+    if (health.mode === 'fastapi' && health.connected) {
+      await createFastapiKbNote(
+        settings,
+        {
+          title,
+          content: turn.content,
+          domain,
+          collection: 'crawled_notes',
+          citation,
+          source_label: 'Agent 最优解归档',
+        },
+        health.sameOriginFastapi,
+      );
+      await refreshHealth();
+      setKbRefreshNonce((n) => n + 1);
+      return true;
+    }
+
     const record: KnowledgeRecord = {
       id: `ans_${Date.now()}`,
       collection: 'crawled_notes',
       domain,
-      title: `诊断归档：${questionText.slice(0, 32)}`,
+      title,
       sourceLabel: 'Agent 最优解归档',
-      citation: `CareMate 诊断记录 · ${today}`,
+      citation,
       content: turn.content,
       enabled: true,
       createdAt: today,
       isCustom: true,
     };
     setKbItems((prev) => [record, ...prev]);
+    return true;
   };
 
   const handleIngestExternalCard = (
@@ -216,18 +278,51 @@ export default function App() {
   };
 
   const handleBooksIngested = (records: KnowledgeRecord[], job: IngestJob) => {
-    setKbItems((prev) => [...records, ...prev]);
+    if (records.length > 0) {
+      setKbItems((prev) => [...records, ...prev]);
+    }
     setIngestJobs((prev) => [job, ...prev]);
+    if (health.mode === 'fastapi' && health.connected) {
+      void refreshHealth();
+      setKbRefreshNonce((n) => n + 1);
+    }
   };
 
-  const handleToggleKbEnabled = (id: string) => {
+  const handleToggleKbEnabled = async (item: KnowledgeRecord) => {
+    const nextEnabled = !item.enabled;
+    if (health.mode === 'fastapi' && health.connected) {
+      await toggleFastapiKbItem(
+        settings,
+        item.collection,
+        item.id,
+        nextEnabled,
+        health.sameOriginFastapi,
+      );
+      setKbItems((prev) =>
+        prev.map((x) => (x.id === item.id ? { ...x, enabled: nextEnabled } : x)),
+      );
+      setKbRefreshNonce((n) => n + 1);
+      return;
+    }
     setKbItems((prev) =>
-      prev.map((item) => (item.id === id ? { ...item, enabled: !item.enabled } : item)),
+      prev.map((x) => (x.id === item.id ? { ...x, enabled: nextEnabled } : x)),
     );
   };
 
-  const handleDeleteKbItem = (id: string) => {
-    setKbItems((prev) => prev.filter((item) => item.id !== id));
+  const handleDeleteKbItem = async (item: KnowledgeRecord) => {
+    if (health.mode === 'fastapi' && health.connected) {
+      await deleteFastapiKbItem(
+        settings,
+        item.collection,
+        item.id,
+        health.sameOriginFastapi,
+      );
+      setKbItems((prev) => prev.filter((x) => x.id !== item.id));
+      await refreshHealth();
+      setKbRefreshNonce((n) => n + 1);
+      return;
+    }
+    setKbItems((prev) => prev.filter((x) => x.id !== item.id));
   };
 
   const activeNav = NAV_ITEMS.find((n) => n.id === activeTab) || NAV_ITEMS[0];
@@ -490,6 +585,7 @@ export default function App() {
               sameOriginFastapi={health.sameOriginFastapi}
               isFastapiConnected={health.mode === 'fastapi' && health.connected}
               jumpTarget={kbJumpTarget}
+              refreshNonce={kbRefreshNonce}
               onToggleEnabled={handleToggleKbEnabled}
               onDeleteItem={handleDeleteKbItem}
               onOpenBookUpload={() => setBookModalOpen(true)}
